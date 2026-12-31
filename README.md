@@ -4,9 +4,9 @@
 
 <p align="center">Snip, record and automate your screen.<br>A small Windows app that waits by the clock, written in <a href="https://github.com/anomalyco/blood">Blood</a>.</p>
 
-<p align="center"><a href="https://github.com/devyo1/blood-toolbox/raw/main/assets/tour.mp4"><img src="assets/tour.webp" width="860" alt="A tour of Blood Toolbox: the panel, snipping a window, marking it up, copying text from a picture, recording the screen, running a macro and using a text shortcut"></a></p>
+<p align="center"><img src="assets/tour.webp" width="860" alt="A tour of Blood Toolbox: the panel, snipping a window, marking it up, copying text from a picture, recording the screen, running a macro and using a text shortcut"></p>
 
-<p align="center"><a href="https://github.com/devyo1/blood-toolbox/raw/main/assets/tour.mp4">Video with sound</a> &nbsp;·&nbsp; <a href="https://github.com/devyo1/blood-toolbox/releases/latest"><b>Download the app</b></a> &nbsp;·&nbsp; <a href="#shortcuts">Shortcuts</a> &nbsp;·&nbsp; <a href="#privacy">Privacy</a></p>
+<p align="center"><a href="https://github.com/devyo1/blood-toolbox/releases/latest"><b>Download the app</b></a> &nbsp;·&nbsp; <a href="#shortcuts">Shortcuts</a> &nbsp;·&nbsp; <a href="#privacy">Privacy</a></p>
 
 ## What it does
 
