@@ -6,7 +6,7 @@
 
 <p align="center"><a href="https://github.com/devyo1/blood-toolbox/raw/main/assets/tour.mp4"><img src="assets/tour.webp" width="860" alt="A tour of Blood Toolbox: the panel, snipping a window, marking it up, copying text from a picture, recording the screen, running a macro and using a text shortcut"></a></p>
 
-<p align="center"><a href="https://github.com/devyo1/blood-toolbox/raw/main/assets/tour.mp4"><b>Download it with sound</b></a> &nbsp;·&nbsp; <a href="#get-it">Get it</a> &nbsp;·&nbsp; <a href="#shortcuts">Shortcuts</a> &nbsp;·&nbsp; <a href="#privacy">Privacy</a></p>
+<p align="center"><a href="https://github.com/devyo1/blood-toolbox/raw/main/assets/tour.mp4">Video with sound</a> &nbsp;·&nbsp; <a href="https://github.com/devyo1/blood-toolbox/releases/latest"><b>Download the app</b></a> &nbsp;·&nbsp; <a href="#shortcuts">Shortcuts</a> &nbsp;·&nbsp; <a href="#privacy">Privacy</a></p>
 
 ## What it does
 
@@ -25,15 +25,39 @@ It also copies text out of pictures, picks colors, pins snips on top of other wi
 
 ## Get it
 
-You need Windows 10 or 11, [Blood](https://github.com/anomalyco/blood) and the Clang compiler from [LLVM](https://llvm.org).
+**[Download toolbox.exe](https://github.com/devyo1/blood-toolbox/releases/latest/download/toolbox.exe)** for 64-bit Windows 10 or 11. There is nothing to install: put it in a folder where it can stay, open it, and click the drop by the clock. If Windows hides the drop, press the small arrow there and drag it next to the clock.
 
-```sh
-git clone https://github.com/devyo1/blood-toolbox
-cd blood-toolbox
-blood build toolbox.main -o toolbox.exe
-```
+The app isn't signed, so Windows may warn you the first time. Press **More info**, then **Run anyway**. If you'd rather not, build it yourself.
 
-Start `toolbox.exe`, then click the drop by the clock. If Windows hides it, press the small arrow there and drag the drop next to the clock.
+To remove it, turn off **Start with Windows** under Tools if you turned it on, quit the app and delete the file. Your settings and files stay in [these folders](#more-about-each-tool).
+
+## Build it yourself
+
+1. Install [LLVM](https://llvm.org) and the Visual Studio Build Tools with the C++ workload:
+
+   ```powershell
+   winget install LLVM.LLVM
+   winget install Microsoft.VisualStudio.2022.BuildTools --override "--passive --wait --add Microsoft.VisualStudio.Workload.VCTools --includeRecommended"
+   ```
+
+2. Install [Blood](https://github.com/anomalyco/blood). The toolbox is made with version 0.0.28.
+
+   ```powershell
+   irm https://raw.githubusercontent.com/anomalyco/blood/HEAD/tools/install/install.ps1 -OutFile install-blood.ps1
+   powershell -ExecutionPolicy Bypass -File install-blood.ps1 -Version 0.0.28
+   ```
+
+3. Open a new PowerShell window and build:
+
+   ```powershell
+   git clone https://github.com/devyo1/blood-toolbox
+   cd blood-toolbox
+   blood build toolbox.main -o toolbox.exe
+   ```
+
+4. Run `blood test` if you changed something, then start `toolbox.exe`.
+
+If Blood can't find Clang, set `$env:BLOOD_CC` to the full path of `clang.exe`. A normal build is tuned to your own processor. To make one that runs on other PCs, set `$env:BLOOD_CPU = "x86-64"` first.
 
 ## Shortcuts
 
@@ -134,7 +158,7 @@ Keys that nobody types with, like Insert, Home or the number pad, work without C
 
 ## Work on it
 
-`blood test` runs the tests. The buttons, windows' contents and tools are Blood; `native/` is C and talks to Windows: it draws, freezes the screen and writes the video.
+The buttons, windows' contents and tools are Blood; `native/` is C and talks to Windows: it draws, freezes the screen and writes the video.
 
 <details>
 <summary><b>What is in each file</b></summary>
