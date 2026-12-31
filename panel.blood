@@ -1,0 +1,616 @@
+/// The panel that opens from the tray. It has five pages: the main one, the tools, how to record, what to record with, and where files go.
+namespace toolbox
+
+/// Everything in the panel that can be clicked. `slot` counts the favorites, and `action` the shortcuts.
+@derive(Copy, Eq, Show)
+pub enum Control { Run { tool: Tool }, Use { tool: Tool }, Macros, OpenLibrary, Slot { slot: u64 }, Tools, Back, Bind { action: u64 }, Star { tool: Tool }, Library, Video, Autostart, Quit,
+    Sound, Microphone, Webcam, Pick { what: Listing }, Choose { at: u64 }, PutIn { corner: Corner }, Pointer, Smooth { on: bool }, Quality { level: Quality }, Recordings, Github,
+    Saving, Keep, Names, OpenFolder { video: bool }, PickFolder { video: bool } }
+
+@derive(Copy, Eq, Show)
+pub enum Sheet { Main, Tools, Video, Saving,
+    /// `count` is how many there are to choose from.
+    Pick { what: Listing, count: u64 } }
+
+// The window is larger than the panel, to leave room for the shadow.
+priv const MARGIN: f32 = 24.0
+priv const PANEL_WIDTH: i32 = 368
+priv const MAIN_HEIGHT: f32 = 290.0
+priv const TOOLS_HEIGHT: f32 = 636.0
+priv const VIDEO_HEIGHT: f32 = 368.0
+priv const SAVING_HEIGHT: f32 = 250.0
+priv const PANEL_HEIGHT: i32 = 684
+priv const ROW: f32 = 32.0
+priv const AMBER: u32 = 0xFFFFB454
+
+struct Place { control: Control, area: Box }
+
+struct Panel {
+    open: bool
+    spot: Spot
+    /// How far it has opened, from 0 to 1.
+    opened: f32
+    /// The page it shows, the one before, and how far it has turned, from 0 to 1.
+    sheet: Sheet
+    from: Sheet
+    turned: f32
+    hover: Option<Control>
+    pressed: Option<Control>
+    focus: Option<Control>
+    glows: Vec<Glow>
+    autostart: bool
+    /// How far the switches have moved, from 0 to 1: Start with Windows, sound, microphone, pointer,
+    /// saving every picture, names, and the webcam.
+    knobs: Vec<f32>
+    settings: Settings
+    /// Shortcuts another program had already.
+    taken: Vec<u64>
+    /// The shortcut being changed: the next keys pressed become it.
+    binding: Option<u64>
+    /// A few words in the corner, when something can't be done.
+    hint: str
+    /// What can be chosen on that page.
+    options: Vec<Device>
+    /// What the pointer rests on and for how long, what is explained now, and how clearly that shows.
+    about: Option<Control>
+    rest: f32
+    told: Option<Control>
+    clear: f32
+}
+
+fn Panel.new(move settings: Settings) -> Panel {
+    Panel {
+        open: false, spot: Spot { area: screen.Rect { x: 0, y: 0, width: 0, height: 0 }, scale: 100 }, opened: 0.0, sheet: .Main, from: .Main, turned: 1.0,
+        hover: .None, pressed: .None, focus: .None, glows: Vec.filled<Glow>(48, Glow { lit: 0.0, pushed: 0.0 }), autostart: false, knobs: Vec.filled<f32>(7, 0.0),
+        settings, taken: [], binding: .None, hint: "", options: [], about: .None, rest: 0.0, told: .None, clear: 1.0,
+    }
+}
+
+priv fn Sheet.height(sheet: Sheet) -> f32 {
+    match sheet {
+        .Main => MAIN_HEIGHT, .Tools => TOOLS_HEIGHT, .Video => VIDEO_HEIGHT, .Saving => SAVING_HEIGHT,
+        .Pick { what, count } => 90.0 + count.to_f32() * ROW + (if what == .Webcams { 44.0 } else { 0.0 }),
+    }
+}
+
+/// The page it was opened from.
+fn Sheet.above(sheet: Sheet) -> Sheet { match sheet { .Main | .Tools => .Main, .Video | .Saving => .Tools, .Pick { .. } => .Video } }
+
+/// The top of a page. All stand on the same bottom edge.
+priv fn top_of(sheet: Sheet) -> f32 { MARGIN + TOOLS_HEIGHT - sheet.height() }
+
+/// The rows of the page about recording: two for sound, a gap, and four for the picture.
+priv fn video_row(at: u64) -> Box {
+    let gap: f32 = if at >= 2 { 32.0 } else { 0.0 }
+    Box { x: MARGIN + 8.0, y: top_of(.Video) + 74.0 + at.to_f32() * ROW + gap, w: 304.0, h: ROW }
+}
+
+/// The rows of the page to choose something.
+priv fn pick_row(sheet: Sheet, at: u64) -> Box { Box { x: MARGIN + 8.0, y: top_of(sheet) + 74.0 + at.to_f32() * ROW, w: 304.0, h: ROW } }
+
+/// Between the name of a row and its switch.
+priv fn pick_button(row: Box) -> Box { Box { x: row.x + 146.0, y: row.y + 3.0, w: 108.0, h: 26.0 } }
+
+/// The rows of the page about files: three for pictures, a gap, and one for videos.
+priv fn saving_row(at: u64) -> Box {
+    let gap: f32 = if at >= 3 { 32.0 } else { 0.0 }
+    Box { x: MARGIN + 8.0, y: top_of(.Saving) + 74.0 + at.to_f32() * ROW + gap, w: 304.0, h: ROW }
+}
+
+/// Buttons side by side at the end of a row.
+priv fn segment(row: Box, at: u64, count: u64) -> Box {
+    let w = 156.0 / count.to_f32()
+    Box { x: row.x + 140.0 + at.to_f32() * w, y: row.y + 3.0, w, h: 26.0 }
+}
+
+/// The row of an action on the tools page. `OPEN` stands in the group below.
+priv fn row_of(action: u64) -> Box {
+    let gap: f32 = if action >= OPEN { 32.0 } else { 0.0 }
+    Box { x: MARGIN + 8.0, y: MARGIN + 74.0 + action.to_f32() * ROW + gap, w: 304.0, h: ROW }
+}
+
+/// What can be clicked on a page, in tab order.
+priv fn places(sheet: Sheet) -> Vec<Place> {
+    let left = MARGIN + 16.0
+    let top = top_of(sheet)
+    if sheet == .Main {
+        let out: Vec<Place> = [
+            Place { control: .Run { tool: .Snip }, area: Box { x: left, y: top + 52.0, w: 168.0, h: 100.0 } },
+            Place { control: .Run { tool: .Window }, area: Box { x: left + 176.0, y: top + 52.0, w: 112.0, h: 46.0 } },
+            Place { control: .Run { tool: .Screen }, area: Box { x: left + 176.0, y: top + 106.0, w: 112.0, h: 46.0 } },
+        ]
+        for slot in 0..FAVORITES { out.push(Place { control: .Slot { slot }, area: Box { x: left + slot.to_f32() * 74.0, y: top + 160.0, w: 66.0, h: 66.0 } }) }
+        out.push(Place { control: .Library, area: Box { x: MARGIN + 276.0, y: top + 10.0, w: 32.0, h: 32.0 } })
+        out.push(Place { control: .Tools, area: Box { x: left + 222.0, y: top + 160.0, w: 66.0, h: 66.0 } })
+        out.push(Place { control: .Macros, area: Box { x: left, y: top + 234.0, w: 288.0, h: 40.0 } })
+        return out
+    }
+    let out: Vec<Place> = [Place { control: .Back, area: Box { x: MARGIN + 10.0, y: top + 10.0, w: 32.0, h: 32.0 } }]
+    if sheet == .Video {
+        // The smaller ones come first, as they lie on the others.
+        for (i, control, what) in [(0u64, Control.Sound, Listing.Programs), (1u64, Control.Microphone, Listing.Microphones), (2u64, Control.Webcam, Listing.Webcams)] {
+            out.push(Place { control: .Pick { what }, area: pick_button(video_row(i)) })
+            out.push(Place { control, area: video_row(i) })
+        }
+        out.push(Place { control: .Pointer, area: video_row(3) })
+        out.push(Place { control: .Smooth { on: false }, area: segment(video_row(4), 0, 2) })
+        out.push(Place { control: .Smooth { on: true }, area: segment(video_row(4), 1, 2) })
+        for (i, level) in [(0u64, Quality.Small), (1u64, Quality.Normal), (2u64, Quality.Best)] { out.push(Place { control: .Quality { level }, area: segment(video_row(5), i, 3) }) }
+        out.push(Place { control: .Recordings, area: Box { x: left, y: top + 314.0, w: 288.0, h: 34.0 } })
+        return out
+    }
+    if sheet is .Pick { what, count } {
+        for at in 0..count { out.push(Place { control: .Choose { at }, area: pick_row(sheet, at) }) }
+        if what == .Webcams {
+            let row = pick_row(sheet, count)
+            for (i, corner) in [(0u64, Corner.TopLeft), (1u64, Corner.TopRight), (2u64, Corner.BottomLeft), (3u64, Corner.BottomRight)] {
+                out.push(Place { control: .PutIn { corner }, area: segment(Box { x: row.x, y: row.y + 12.0, w: row.w, h: ROW }, i, 4) })
+            }
+        }
+        return out
+    }
+    if sheet == .Saving {
+        out.push(Place { control: .Keep, area: saving_row(0) })
+        out.push(Place { control: .Names, area: saving_row(1) })
+        for (at, video) in [(2u64, false), (3u64, true)] {
+            let row = saving_row(at)
+            out.push(Place { control: .OpenFolder { video }, area: Box { x: row.x, y: row.y, w: 222.0, h: ROW } })
+            out.push(Place { control: .PickFolder { video }, area: Box { x: row.x + 228.0, y: row.y + 3.0, w: 68.0, h: 26.0 } })
+        }
+        return out
+    }
+    for action in 0..ACTIONS {
+        let row = row_of(action)
+        if action < OPEN { out.push(Place { control: .Use { tool: TOOLS[action] }, area: Box { x: row.x + 8.0, y: row.y + 2.0, w: 150.0, h: 28.0 } }) }
+        if action == LIBRARY { out.push(Place { control: .OpenLibrary, area: Box { x: row.x, y: row.y, w: 158.0, h: ROW } }) }
+        out.push(Place { control: .Bind { action }, area: Box { x: row.x + 162.0, y: row.y + 3.0, w: 104.0, h: 26.0 } })
+        if action < OPEN && !TOOLS[action].fixed() {
+            out.push(Place { control: .Star { tool: TOOLS[action] }, area: Box { x: row.x + 269.0, y: row.y + 1.0, w: 30.0, h: 30.0 } })
+        }
+    }
+    out.push(Place { control: .Video, area: row_of(ACTIONS) })
+    out.push(Place { control: .Saving, area: row_of(ACTIONS + 1) })
+    let last = row_of(ACTIONS + 2)
+    out.push(Place { control: .Autostart, area: last })
+    out.push(Place { control: .Quit, area: Box { x: last.x + 8.0, y: last.y + ROW + 8.0, w: 250.0, h: 30.0 } })
+    out.push(Place { control: .Github, area: Box { x: last.x + 266.0, y: last.y + ROW + 8.0, w: 30.0, h: 30.0 } })
+    out
+}
+
+fn Panel.control_at(p: Panel, x: i32, y: i32) -> Option<Control> {
+    for place in places(p.sheet) { if place.area.holds(x.to_f32(), y.to_f32()) { return .Some(place.control) } }
+    .None
+}
+
+/// Moves toward `goal`, faster the further away. True once it's there.
+priv fn approach(mut value: f32, goal: f32, seconds: f32, speed: f32) -> bool {
+    let away = goal - value
+    if away < 0.004 && away > -0.004 { value = goal; return true }
+    value += away * unit(seconds * speed)
+    false
+}
+
+/// Moves evenly toward `goal`, taking this long for the whole way. True once it's there.
+priv fn glide(mut value: f32, goal: f32, seconds: f32, whole: f32) -> bool {
+    if value == goal { return true }
+    let step = seconds / whole
+    value = if value < goal { std.num.min(goal, value + step) } else { std.num.max(goal, value - step) }
+    false
+}
+
+/// Moves everything on by this much time. True if something still moves.
+fn Panel.animate(mut p: Panel, seconds: f32) -> bool {
+    let still = glide(mut p.opened, if p.open { 1.0 } else { 0.0 }, seconds, if p.open { 0.18 } else { 0.11 })
+    if !glide(mut p.turned, 1.0, seconds, 0.24) { still = false }
+    let here = places(p.sheet)
+    for i in 0..here.len() {
+        let control = here[i].control
+        let bound = if p.binding is .Some(action) { control == .Bind { action } } else { false }
+        let lit: f32 = if p.hover == .Some(control) || p.focus == .Some(control) || bound { 1.0 } else { 0.0 }
+        let pushed: f32 = if p.pressed == .Some(control) && p.hover == .Some(control) { 1.0 } else { 0.0 }
+        if !approach(mut p.glows[i].lit, lit, seconds, 16.0) { still = false }
+        if !approach(mut p.glows[i].pushed, pushed, seconds, 30.0) { still = false }
+    }
+    let video = p.settings.video
+    for (i, on) in [(0u64, p.autostart), (1u64, video.sound), (2u64, video.microphone), (3u64, video.pointer), (4u64, p.settings.keep), (5u64, p.settings.names), (6u64, video.webcam)] {
+        if !approach(mut p.knobs[i], if on { 1.0 } else { 0.0 }, seconds, 18.0) { still = false }
+    }
+    !p.explain(seconds) || !still
+}
+
+/// Explains what the pointer rests on after a moment, and the next thing sooner. True once it's done.
+fn Panel.explain(mut p: Panel, seconds: f32) -> bool {
+    let about: Option<Control> = .None
+    let under: Option<Control> = if p.hover.is_some() { p.hover } else { p.focus }
+    if under is .Some(control) { if !p.words_about(control).is_empty() { about = .Some(control) } }
+    if about != p.about { p.about = about; p.rest = 0.0 }
+    let clear = glide(mut p.clear, 1.0, seconds, 0.12)
+    if about == p.told { return clear }
+    p.rest += seconds
+    if p.rest >= (if p.told.is_some() { 0.12 } else { 0.6 }) { p.told = about; p.clear = 0.0 }
+    false
+}
+
+/// What something on the page does, or nothing if that is plain to see.
+fn Panel.words_about(p: Panel, control: Control) -> str {
+    match control {
+        .Use { tool } => tool.about(),
+        .Star { tool } => if p.settings.favorites.contains(tool) { "Takes it off the main panel" } else { "Puts it on the main panel" },
+        .Bind { .. } => "Click it, then press the keys you want to use",
+        .OpenLibrary => "Your recent pictures, videos, macros and texts",
+        .Video => "Sound, microphone, webcam and quality",
+        .Saving => "Where files go, and how they are named",
+        .Autostart => "Waits by the clock as soon as you sign in",
+        .Quit => "Closes it. The shortcuts stop working too",
+        .Sound => "Records what you hear",
+        .Pick { what: .Programs } => "Record every app, or only one",
+        .Microphone => "Records your voice",
+        .Pick { what: .Microphones } => "Choose which microphone",
+        .Webcam => "Only on while you record, never in between",
+        .Pick { what: .Webcams } => "Choose the webcam and its corner",
+        .Smooth { .. } => "60 looks smoother, 30 makes smaller files",
+        .Quality { .. } => "Better quality makes bigger files",
+        _ => "",
+    }
+}
+
+/// A quiet line that gives way to an explanation of something on `rows`.
+priv fn Panel.line(p: Panel, usual: str, y: f32, from: f32, to: f32) needs { Desk } {
+    let words = usual.clone()
+    let color = QUIET
+    if p.told is .Some(control) {
+        for place in places(p.sheet) { if place.control == control && place.area.y >= from && place.area.y < to { words = p.words_about(control); color = 0xFFD7D8DE } }
+    }
+    Desk.text(words, MARGIN + 18.0, y, 290.0, 20.0, 12.0, false, .Left, faded(color, p.clear))
+}
+
+/// Turns to a page.
+fn Panel.turn_to(mut p: Panel, sheet: Sheet) {
+    if sheet != p.sheet {
+        // Changing your mind halfway goes back from there.
+        p.turned = if sheet == p.from { 1.0 - p.turned } else { 0.0 }
+        p.from = p.sheet
+        p.sheet = sheet
+    }
+    p.hint = ""
+    p.about = .None
+    p.told = .None
+    p.rest = 0.0
+    p.clear = 1.0
+    p.hover = .None
+    p.pressed = .None
+    p.focus = .None
+    for i in 0..p.glows.len() { p.glows[i] = Glow { lit: 0.0, pushed: 0.0 } }
+}
+
+/// The control that was clicked, if any.
+fn Panel.handle(mut p: Panel, event: Event) -> Option<Control> {
+    match event {
+        .Move { x, y } => { p.hover = p.control_at(x, y) }
+        .Leave => { p.hover = .None }
+        .Down { x, y } => { p.hover = p.control_at(x, y); p.pressed = p.hover; p.focus = .None }
+        .Up { x, y } => {
+            let clicked = p.pressed
+            p.hover = p.control_at(x, y)
+            p.pressed = .None
+            if clicked == p.hover { return clicked }
+        }
+        .Key { code, modifiers } => match code {
+            9 => p.move_focus(modifiers & 4 == 0),
+            37 | 38 => p.move_focus(false),
+            39 | 40 => p.move_focus(true),
+            13 | 32 => return p.focus,
+            _ => {}
+        }
+        _ => {}
+    }
+    .None
+}
+
+fn Panel.move_focus(mut p: Panel, forward: bool) {
+    let here = places(p.sheet)
+    let at: u64 = if forward { 0 } else { here.len() - 1 }
+    if p.focus is .Some(current) {
+        for i in 0..here.len() { if here[i].control == current { at = (i + (if forward { 1 } else { here.len() - 1 })) % here.len() } }
+    }
+    p.focus = .Some(here[at].control)
+}
+
+/// The shortcut of an action as people read it. Nothing if it has none, or another program has it.
+fn Panel.shortcut(p: Panel, action: u64) -> str { if p.taken.contains(action) { "" } else { p.settings.shortcuts[action].name() } }
+
+/// The shortcut of the tool under the pointer.
+fn Panel.hovered_shortcut(p: Panel) -> str {
+    if p.sheet != .Main { return "" }
+    let tool: Tool = match p.hover ?? p.focus ?? Control.Tools {
+        .Run { tool } => tool,
+        .Slot { slot } => if slot < p.settings.favorites.len() { p.settings.favorites[slot] } else { return "" },
+        _ => return "",
+    }
+    if tool == .Snip { return "" } // it's on the button
+    for i in 0..TOOLS.len() { if TOOLS[i] == tool { return p.shortcut(i) } }
+    ""
+}
+
+fn Panel.draw(p: Panel) needs { Desk } {
+    // One page fades out, the panel grows or shrinks, and the other fades in.
+    let height = p.from.height() + (p.sheet.height() - p.from.height()) * smooth((p.turned - 0.25) * 2.0)
+    let body = Box { x: MARGIN, y: MARGIN + TOOLS_HEIGHT - height, w: 320.0, h: height }
+    shadow(body, 16.0)
+    round(body, 16.0, PANEL_TOP, PANEL_BOTTOM, EDGE)
+    let sheet = if p.turned > 0.5 { p.sheet } else { p.from }
+    let ink = unit(if p.turned > 0.5 { (p.turned - 0.75) * 4.0 } else { 1.0 - p.turned * 4.0 })
+    if ink == 0.0 { return }
+    Desk.ink(ink)
+    let top = top_of(sheet)
+    if sheet == .Tools { p.draw_tools_frame(top) } else if sheet == .Video { p.draw_video_frame(top) } else if sheet == .Saving { p.draw_saving_frame(top) } else if sheet is .Pick { what, count } { draw_pick_frame(what, count, top) } else {
+        logo(MARGIN + 16.0, top + 14.0, 24.0)
+        Desk.text("Blood Toolbox", MARGIN + 46.0, top + 12.0, 130.0, 28.0, 15.0, true, .Left, INK)
+        Desk.text(p.hovered_shortcut(), MARGIN + 150.0, top + 12.0, 120.0, 28.0, 12.0, false, .Right, QUIET)
+    }
+    let here = places(sheet)
+    for upper in [false, true] {
+        for i in 0..here.len() {
+            // These lie on other ones.
+            if (here[i].control is .Pick { .. }) != upper { continue }
+            let glow = if sheet == p.sheet { p.glows[i] } else { Glow { lit: 0.0, pushed: 0.0 } }
+            p.draw_control(here[i].control, here[i].area.shrunk(glow.pushed * 1.5), glow.lit)
+        }
+    }
+}
+
+/// Slow at both ends.
+priv fn smooth(t: f32) -> f32 { let x = unit(t); x * x * (3.0 - 2.0 * x) }
+
+fn Panel.draw_control(p: Panel, control: Control, area: Box, lit: f32) needs { Desk } {
+    match control {
+        .Run { tool: .Snip } => p.draw_snip(area, lit),
+        .Run { tool } => {
+            card(area, lit)
+            icon(tool.icon(), area.x + 12.0, area.y + 13.0, 20.0, mixed(0xFFD7D8DE, RED, lit))
+            Desk.text(tool.name(), area.x + 41.0, area.y, area.w - 44.0, area.h, 13.0, false, .Left, INK)
+        }
+        .Use { tool } => {
+            card(area, lit)
+            icon(tool.icon(), area.x + 8.0, area.y + 6.0, 16.0, mixed(0xFFD7D8DE, RED, lit))
+            Desk.text(tool.name(), area.x + 32.0, area.y, area.w - 36.0, area.h, 13.0, false, .Left, INK)
+        }
+        .OpenLibrary => {
+            round(area, 9.0, faded(TILE, lit), faded(TILE, lit), CLEAR)
+            icon(.Library, area.x + 10.0, area.y + 7.0, 18.0, mixed(0xFFD7D8DE, RED, lit))
+            Desk.text("Open library", area.x + 40.0, area.y, area.w - 44.0, area.h, 13.0, false, .Left, INK)
+        }
+        .Macros => {
+            card(area, lit)
+            icon(.Macro, area.x + 12.0, area.y + 10.0, 20.0, mixed(0xFFD7D8DE, RED, lit))
+            Desk.text("Macros", area.x + 41.0, area.y, 70.0, area.h, 13.0, false, .Left, INK)
+            Desk.text("Record or run steps", area.x + 100.0, area.y, 150.0, area.h, 12.0, false, .Right, QUIET)
+            icon(.Next, area.x + 260.0 + lit * 2.0, area.y + 11.0, 18.0, mixed(QUIET, RED, lit))
+        }
+        .Slot { slot } => {
+            if slot < p.settings.favorites.len() {
+                let tool = p.settings.favorites[slot]
+                small_tile(area, lit, tool.icon(), tool.name(), INK)
+            } else { small_tile(area, lit, .Add, "Add", QUIET) }
+        }
+        .Tools => small_tile(area, lit, .Tools, "Tools", INK),
+        .Back => {
+            round(area, 9.0, faded(TILE_HOT, lit), faded(TILE_HOT, lit), CLEAR)
+            icon(.Back, area.x + 6.0, area.y + 6.0, 20.0, mixed(INK, RED, lit))
+        }
+        .Bind { action } => p.draw_bind(action, area, lit),
+        .Star { tool } => {
+            round(area, 9.0, faded(TILE_HOT, lit), faded(TILE_HOT, lit), CLEAR)
+            star(area.x + 6.0, area.y + 6.0, 18.0, mixed(0xFF6B6D77, INK, lit), if p.settings.favorites.contains(tool) { 1.0 } else { 0.0 })
+        }
+        .Library => {
+            round(area, 9.0, faded(TILE_HOT, lit), faded(TILE_HOT, lit), CLEAR)
+            icon(.Library, area.x + 6.0, area.y + 6.0, 20.0, mixed(0xFFD7D8DE, RED, lit))
+        }
+        .Video => leads_on(area, lit, .Record, "Video settings"),
+        .Saving => leads_on(area, lit, .Save, "Saving and names"),
+        .Keep => switch(area, lit, .Save, "Save every picture", p.knobs[4], 296.0),
+        .Names => switch(area, lit, .Text, "Name files by what's in them", p.knobs[5], 296.0),
+        .OpenFolder { video } => {
+            round(area, 9.0, faded(TILE, lit), faded(TILE, lit), CLEAR)
+            icon(.Folder, area.x + 10.0, area.y + 7.0, 18.0, mixed(0xFFD7D8DE, RED, lit))
+            let chosen = if video { p.settings.videos.clone() } else { p.settings.pictures.clone() }
+            let words = if chosen.is_empty() { if video { "Videos/Blood Toolbox" } else { "Pictures/Blood Toolbox" } } else { short_path(chosen) }
+            Desk.text(words, area.x + 40.0, area.y, area.w - 44.0, area.h, 13.0, false, .Left, INK)
+        }
+        .PickFolder { .. } => {
+            card(area, lit)
+            Desk.text("Change", area.x, area.y, area.w, area.h, 12.0, false, .Center, INK)
+        }
+        .Autostart => switch(area, lit, .Start, "Start with Windows", p.knobs[0], 264.0),
+        .Sound => switch(area, lit, .Sound, "Computer sound", p.knobs[1], 296.0),
+        .Microphone => switch(area, lit, .Microphone, "Microphone", p.knobs[2], 296.0),
+        .Webcam => switch(area, lit, .Webcam, "Webcam", p.knobs[6], 296.0),
+        .Pick { what } => {
+            round(area, 7.0, mixed(TILE, TILE_HOT, lit), mixed(TILE, TILE_HOT, lit), mixed(EDGE, 0xFF8A2A36, lit))
+            let chosen = p.settings.devices.get(what)
+            let words = if chosen.id.is_empty() { match what { .Microphones => "Default", .Programs => "Every app", .Webcams => "Choose" } } else { short_name(chosen.name) }
+            Desk.text(words, area.x + 9.0, area.y, area.w - 28.0, area.h, 12.0, false, .Left, mixed(QUIET, INK, lit))
+            icon(.Next, area.x + area.w - 19.0, area.y + 6.0, 14.0, mixed(QUIET, RED, lit))
+        }
+        .Choose { at } => {
+            round(area, 9.0, faded(TILE, lit), faded(TILE, lit), CLEAR)
+            if at >= p.options.len() || !(p.sheet is .Pick { .. } || p.from is .Pick { .. }) { return }
+            let what: Listing = if p.sheet is .Pick { what, .. } { what } else if p.from is .Pick { what, .. } { what } else { .Webcams }
+            let chosen = p.settings.devices.get(what).id == p.options[at].id
+            let ring = Box { x: area.x + 11.0, y: area.y + 8.0, w: 16.0, h: 16.0 }
+            round(ring, 8.0, CLEAR, CLEAR, if chosen { RED } else { mixed(0xFF6B6D77, INK, lit) })
+            if chosen { round(ring.shrunk(4.0), 4.0, RED, RED, CLEAR) }
+            Desk.text(p.options[at].name, area.x + 40.0, area.y, area.w - 48.0, area.h, 13.0, false, .Left, INK)
+        }
+        .PutIn { corner } => {
+            choice(area, lit, "", p.settings.video.corner == corner)
+            // A small screen with the webcam in it.
+            let small = Box { x: area.x + area.w / 2.0 - 10.0, y: area.y + 6.0, w: 20.0, h: 14.0 }
+            round(small, 3.0, CLEAR, CLEAR, 0xFF8A8C96)
+            let left = corner == .TopLeft || corner == .BottomLeft
+            let top = corner == .TopLeft || corner == .TopRight
+            let dot = Box { x: if left { small.x + 2.5 } else { small.x + 10.5 }, y: if top { small.y + 2.5 } else { small.y + 6.5 }, w: 7.0, h: 5.0 }
+            round(dot, 1.5, RED, RED, CLEAR)
+        }
+        .Pointer => switch(area, lit, .Pointer, "Show mouse pointer", p.knobs[3], 296.0),
+        .Smooth { on } => choice(area, lit, if on { "60 fps" } else { "30 fps" }, p.settings.video.smooth == on),
+        .Quality { level } => choice(area, lit, match level { .Small => "Small", .Normal => "Normal", .Best => "Best" }, p.settings.video.quality == level),
+        .Recordings => {
+            card(area, lit)
+            icon(.Folder, area.x + 78.0, area.y + 8.0, 18.0, mixed(0xFFD7D8DE, RED, lit))
+            Desk.text("Open recordings", area.x + 106.0, area.y, 150.0, area.h, 13.0, false, .Left, INK)
+        }
+        .Github => {
+            round(area, 9.0, faded(TILE_HOT, lit), faded(TILE_HOT, lit), CLEAR)
+            octocat(area.x + 7.0, area.y + 7.0, 16.0, mixed(0xFF6B6D77, INK, lit))
+        }
+        .Quit => {
+            card(area, lit)
+            Desk.text("Quit Blood Toolbox", area.x, area.y, area.w, area.h, 13.0, false, .Center, mixed(QUIET, INK, lit))
+        }
+    }
+}
+
+/// A row that opens another page.
+priv fn leads_on(area: Box, lit: f32, kind: Icon, name: str) needs { Desk } {
+    round(area, 9.0, faded(TILE, lit), faded(TILE, lit), CLEAR)
+    icon(kind, area.x + 10.0, area.y + 7.0, 18.0, 0xFFD7D8DE)
+    Desk.text(name, area.x + 40.0, area.y, 180.0, area.h, 13.0, false, .Left, INK)
+    icon(.Next, area.x + 247.0 + lit * 2.0, area.y + 7.0, 18.0, mixed(QUIET, RED, lit))
+}
+
+/// `Microphone (Yeti)` is all the same up to the part that matters.
+priv fn short_name(name: str) -> str {
+    if name.starts_with("Microphone (") && name.ends_with(")") { name[12..name.len() - 1].clone() } else { name.clone() }
+}
+
+/// The drive and the last folder of a long path, which say the most.
+priv fn short_path(path: str) -> str {
+    if path.len() <= 26 { return path.clone() }
+    let parts = std.text.split(path, "/")
+    if parts.len() < 3 { return path.clone() }
+    "${parts[0]}/…/${last_part(path)}"
+}
+
+/// One of a few that are side by side.
+priv fn choice(area: Box, lit: f32, name: str, chosen: bool) needs { Desk } {
+    let box = Box { x: area.x + 1.5, y: area.y, w: area.w - 3.0, h: area.h }
+    let color = if chosen { 0xFF3A2026 } else { mixed(TILE, TILE_HOT, lit) }
+    round(box, 7.0, color, color, if chosen { RED } else { mixed(EDGE, 0xFF8A2A36, lit) })
+    Desk.text(name, box.x, box.y, box.w, box.h, 12.0, false, .Center, if chosen { INK } else { mixed(QUIET, INK, lit) })
+}
+
+/// `end` is how far from the row's left the switch ends.
+priv fn switch(area: Box, lit: f32, kind: Icon, name: str, knob: f32, end: f32) needs { Desk } {
+    round(area, 9.0, faded(TILE, lit), faded(TILE, lit), CLEAR)
+    icon(kind, area.x + 10.0, area.y + 7.0, 18.0, 0xFFD7D8DE)
+    Desk.text(name, area.x + 40.0, area.y, 180.0, area.h, 13.0, false, .Left, INK)
+    let track = Box { x: area.x + end - 34.0, y: area.y + 7.0, w: 34.0, h: 18.0 }
+    let color = mixed(0xFF3F414A, RED, knob)
+    round(track, 9.0, color, color, CLEAR)
+    round(Box { x: track.x + 3.0 + knob * 16.0, y: track.y + 3.0, w: 12.0, h: 12.0 }, 6.0, 0xFFFFFFFF, 0xFFFFFFFF, CLEAR)
+}
+
+priv fn card(area: Box, lit: f32) needs { Desk } {
+    let color = mixed(TILE, TILE_HOT, lit)
+    round(area, 10.0, mixed(color, 0xFFFFFFFF, 0.025), color, mixed(EDGE, 0xFF8A2A36, lit))
+}
+
+priv fn small_tile(area: Box, lit: f32, kind: Icon, name: str, color: u32) needs { Desk } {
+    card(area, lit)
+    icon(kind, area.x + 23.0, area.y + 12.0, 20.0, mixed(if color == INK { 0xFFD7D8DE } else { color }, RED, lit))
+    Desk.text(name, area.x + 1.0, area.y + 38.0, area.w - 2.0, 18.0, 11.0, false, .Center, color)
+}
+
+fn Panel.draw_snip(p: Panel, area: Box, lit: f32) needs { Desk } {
+    // A red glow that grows under the pointer.
+    for i in 1..6 {
+        let out = i.to_f32() * 1.2
+        let glow = faded(0x12FF3B4A, 0.3 + lit * 0.7)
+        round(area.shrunk(-out), 12.0 + out, glow, glow, CLEAR)
+    }
+    round(area, 12.0, mixed(RED_LIGHT, 0xFFFF5663, lit), mixed(RED_DEEP, 0xFFD0152C, lit), 0x30FFFFFF)
+    icon(.Snip, area.x + 15.0, area.y + 15.0, 26.0, 0xFFFFFFFF)
+    Desk.text("Snip", area.x + 15.0, area.y + 49.0, 100.0, 24.0, 17.0, true, .Left, 0xFFFFFFFF)
+    Desk.text("Drag or click a window", area.x + 15.0, area.y + 71.0, area.w - 20.0, 18.0, 12.0, false, .Left, 0xFFFFE3E5)
+    let keys = p.shortcut(0)
+    if !keys.is_empty() && keys.len() <= 12 {
+        let w = 16.0 + keys.len().to_f32() * 6.4
+        let chip = Box { x: area.x + area.w - w - 11.0, y: area.y + 12.0, w, h: 20.0 }
+        round(chip, 6.0, 0x38000000, 0x38000000, CLEAR)
+        Desk.text(keys, chip.x, chip.y, chip.w, chip.h, 11.0, false, .Center, 0xFFFFFFFF)
+    }
+}
+
+/// Everything on the tools page that can't be clicked.
+fn Panel.draw_tools_frame(p: Panel, top: f32) needs { Desk } {
+    Desk.text("Tools", MARGIN + 48.0, top + 12.0, 80.0, 28.0, 15.0, true, .Left, INK)
+    let words = if !p.hint.is_empty() { p.hint.clone() } else if p.binding is .Some(_) { "Esc cancels, Del clears" } else if p.hover == .Some(.Github) || p.focus == .Some(.Github) { "github.com/devyo1" } else { "" }
+    Desk.text(words, MARGIN + 104.0, top + 12.0, 200.0, 28.0, 12.0, false, .Right, if p.hint.is_empty() { QUIET } else { AMBER })
+    p.line("Click one to use it. Star 3 for the main panel", top + 50.0, 0.0, 9999.0)
+    let open = row_of(OPEN)
+    Desk.path([0.0, MARGIN + 16.0, open.y - 27.5, 1.0, MARGIN + 304.0, open.y - 27.5], CLEAR, CLEAR, EDGE, 1.0)
+    Desk.text("Settings", MARGIN + 18.0, open.y - 22.0, 220.0, 20.0, 12.0, false, .Left, QUIET)
+    row_label(OPEN, .Open)
+}
+
+/// Everything on the page about recording that can't be clicked.
+fn Panel.draw_video_frame(p: Panel, top: f32) needs { Desk } {
+    Desk.text("Video settings", MARGIN + 48.0, top + 12.0, 130.0, 28.0, 15.0, true, .Left, INK)
+    Desk.text(p.hint, MARGIN + 164.0, top + 12.0, 140.0, 28.0, 12.0, false, .Right, AMBER)
+    let picture = video_row(2)
+    p.line("Sound", top + 50.0, 0.0, picture.y)
+    Desk.path([0.0, MARGIN + 16.0, picture.y - 27.5, 1.0, MARGIN + 304.0, picture.y - 27.5], CLEAR, CLEAR, EDGE, 1.0)
+    p.line("Picture", picture.y - 22.0, picture.y, 9999.0)
+    for (i, kind, name) in [(4u64, Icon.Smooth, "Smoothness"), (5u64, Icon.Quality, "Quality")] {
+        let row = video_row(i)
+        icon(kind, row.x + 10.0, row.y + 7.0, 18.0, 0xFFD7D8DE)
+        Desk.text(name, row.x + 40.0, row.y, 96.0, row.h, 13.0, false, .Left, INK)
+    }
+}
+
+/// Everything on the page to choose something that can't be clicked.
+priv fn draw_pick_frame(what: Listing, count: u64, top: f32) needs { Desk } {
+    let (title, words) = match what {
+        .Microphones => ("Microphone", "Which one hears you"),
+        .Programs => ("Computer sound", "Whose sound to record. Open an app to see it here"),
+        .Webcams => ("Webcam", "Only on while you record, never in between"),
+    }
+    Desk.text(title, MARGIN + 48.0, top + 12.0, 200.0, 28.0, 15.0, true, .Left, INK)
+    Desk.text(words, MARGIN + 18.0, top + 50.0, 290.0, 20.0, 12.0, false, .Left, QUIET)
+    if what == .Webcams { Desk.text("Corner", MARGIN + 48.0, top + 86.0 + count.to_f32() * ROW, 90.0, ROW, 13.0, false, .Left, INK) }
+}
+
+/// Everything on the page about files that can't be clicked.
+fn Panel.draw_saving_frame(p: Panel, top: f32) needs { Desk } {
+    Desk.text("Saving and names", MARGIN + 48.0, top + 12.0, 150.0, 28.0, 15.0, true, .Left, INK)
+    Desk.text(p.hint, MARGIN + 180.0, top + 12.0, 124.0, 28.0, 12.0, false, .Right, AMBER)
+    Desk.text("Pictures", MARGIN + 18.0, top + 50.0, 220.0, 20.0, 12.0, false, .Left, QUIET)
+    let videos = saving_row(3)
+    Desk.path([0.0, MARGIN + 16.0, videos.y - 27.5, 1.0, MARGIN + 304.0, videos.y - 27.5], CLEAR, CLEAR, EDGE, 1.0)
+    Desk.text("Videos are always saved", MARGIN + 18.0, videos.y - 22.0, 220.0, 20.0, 12.0, false, .Left, QUIET)
+}
+
+priv fn row_label(action: u64, kind: Icon) needs { Desk } {
+    let row = row_of(action)
+    icon(kind, row.x + 10.0, row.y + 7.0, 18.0, 0xFFD7D8DE)
+    Desk.text(action_name(action), row.x + 40.0, row.y, 96.0, row.h, 13.0, false, .Left, INK)
+}
+
+/// The shortcut in small print. It only looks like a button under the pointer, so the tools stand out.
+fn Panel.draw_bind(p: Panel, action: u64, area: Box, lit: f32) needs { Desk } {
+    if p.binding == .Some(action) { pill(area, lit, "", true, false); return }
+    round(area, 7.0, faded(TILE_HOT, lit), faded(TILE_HOT, lit), faded(0xFF8A2A36, lit))
+    let keys = p.settings.shortcuts[action].name()
+    let (words, ink) = if keys.is_empty() { ("Set shortcut", mixed(0xFF5F616B, INK, lit)) } else if p.taken.contains(action) { ("Used elsewhere", AMBER) } else { (keys, mixed(QUIET, INK, lit)) }
+    Desk.text(words, area.x + 2.0, area.y, area.w - 4.0, area.h, 11.0, false, .Center, ink)
+}
+
+priv fn pill(area: Box, lit: f32, keys: str, waiting: bool, taken: bool) needs { Desk } {
+    let color = if waiting { 0xFF3A2026 } else { mixed(TILE, TILE_HOT, lit) }
+    round(area, 7.0, color, color, if waiting { RED } else { mixed(EDGE, 0xFF8A2A36, lit) })
+    let (words, ink) = if waiting { ("Press keys…", INK) } else if keys.is_empty() { ("Set shortcut", mixed(0xFF7C7E88, INK, lit)) }
+        else if taken { ("Used elsewhere", AMBER) } else { (keys.clone(), INK) }
+    Desk.text(words, area.x + 4.0, area.y, area.w - 8.0, area.h, 12.0, false, .Center, ink)
+}

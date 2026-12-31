@@ -1,0 +1,46 @@
+Lock {
+  deps: [
+    LockedDep {
+      name: "automate"
+      url: "https://github.com/devyo1/blood-automate.git"
+      version: "0.2.1"
+      ref: "refs/tags/v0.2.1"
+      commit: "bb0d0f15c4e5801ba091d4219e91fc973cd0a0cb"
+      hash: "blake3:e114d9afb5d2f356224f8db7360a214f4981c478f6c59e7635704d465ac7ce9f"
+      deps: ["input", "screen"]
+      caps: [.Clock]
+      allow_ffi: true
+    }
+    LockedDep {
+      name: "image"
+      url: "https://github.com/anomalyco/blood.git"
+      version: "0.1.0"
+      ref: "refs/tags/v0.0.28"
+      commit: "c3b7430d145ebedb7248e0b92a86780d14c8c211"
+      hash: "blake3:8aaa27cadfc5679d94e1f2318e46d7585da73fc8a3e0a0219c65487ca7d1b53b"
+      path: "pkg/image"
+    }
+    LockedDep {
+      name: "input"
+      url: "https://github.com/devyo1/blood-input.git"
+      version: "0.4.0"
+      ref: "refs/tags/v0.4.0"
+      commit: "5363fc078dcd6a59bdb984bce32829c018c0ed3d"
+      hash: "blake3:52b65ccdd2761dd6d6b7ca2f4dfbcf18c960896df8cf6c0aad7f023ed5d0c692"
+      deps: ["image"]
+      caps: [.Clock]
+      allow_ffi: true
+    }
+    LockedDep {
+      name: "screen"
+      url: "https://github.com/devyo1/blood-screen.git"
+      version: "0.2.0"
+      ref: "refs/tags/v0.2.0"
+      commit: "66cb2d41a4c264c0da6c49c0d2115bcff382ab06"
+      hash: "blake3:7ac2bf548bae58bc636c326b6462d4941f9d71fdd39fe0338ec71b1b53373e0e"
+      deps: ["image"]
+      caps: [.Clock]
+      allow_ffi: true
+    }
+  ]
+}

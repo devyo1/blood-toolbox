@@ -1,0 +1,647 @@
+/// What the toolbox does with pictures, recordings, macros and text shortcuts.
+namespace toolbox
+
+// ---- Pictures
+
+/// A new name for a file, from the time. Names sort by age.
+/// Like `2026-12-30 14.15.02`.
+priv fn stamp_of(at: std.time.DateTime) -> str { "${std.time.format_date(at.date)} ${std.text.replace(std.time.format_time(at.time)[..8].clone(), ":", ".")}" }
+
+fn App.next_name(mut app: App) -> str needs { std.sys.Clock } {
+    let now: Option<std.time.DateTime> = try std.time.local(std.sys.Clock.wall())
+    let name = if now is .Some(at) { stamp_of(at) } else { "2000-01-01 00.00.00" }
+    if name == app.stamp { app.stamps += 1; return "$name (${app.stamps})" }
+    app.stamp = name.clone()
+    app.stamps = 1
+    name
+}
+
+/// Keeps a picture in Recent, where the oldest ones make room, and saves it if the user wants that.
+/// False if it should have been saved but couldn't.
+fn App.remember(mut app: App, picture: screen.Picture) -> bool needs { Desk, std.sys.Clock, std.sys.Fs } {
+    let name = app.next_name()
+    let folder = app.recent()
+    let source = std.mem.take(mut app.source) ?? Source { program: "", title: "", whole: false }
+    let guess = if app.panel.settings.names { source.name([]) } else { "" }
+    app.current = name.clone()
+    let file = ""
+    let saved = true
+    if app.panel.settings.keep {
+        let place = app.pictures()
+        let done: Option<()> = try {
+            std.sys.Fs.make_dir_all(place.clone())?
+            file = free_path(place, if guess.is_empty() { "Picture $name" } else { guess.clone() }, ".png")
+            Desk.save(picture, file)?
+        }
+        if done.is_none() { saved = false; file = "" }
+    }
+    let done: Option<()> = try {
+        std.sys.Fs.make_dir_all(folder.clone())?
+        Desk.save(picture, "$folder/$name.png")?
+        Desk.save(picture.shrink_to(320)?, "$folder/$name.thumb")?
+    }
+    if done.is_none() { return saved } // the clipboard has it anyway
+    app.make_room()
+    if app.panel.settings.names {
+        if !guess.is_empty() { std.sys.Fs.write_atomic("$folder/$name.name", std.bytes.of_str(guess)) catch { _ => {} } }
+        app.unnamed.push(Unnamed { stamp: name, file, source })
+        if app.unnamed.len() == 1 { app.name_next() }
+    }
+    saved
+}
+
+fn App.make_room(app: App) needs { std.sys.Fs } {
+    let names = recent_names(app.recent())
+    // The newest one may not be written yet.
+    for i in 0..names.len() { if i >= KEPT { forget_shot(app.recent(), names[i]) } }
+}
+
+fn App.reload_shots(mut app: App) needs { std.sys.Clock, std.sys.Fs } {
+    if !app.library.open { return }
+    let today: Option<std.time.DateTime> = try std.time.local(std.sys.Clock.wall())
+    app.library.shots = load_shots(app.recent(), if today is .Some(at) { std.time.format_date(at.date) } else { "" })
+    app.library.dirty = true
+}
+
+/// Opens the viewer. Marks that are only in the one that was open are kept in Recent.
+fn App.view(mut app: App, picture: screen.Picture, pencil: Option<Pencil>) needs { Desk, std.sys.Clock, std.sys.Fs } {
+    app.close_viewer()
+    app.viewers.push(Viewer.new(picture.clone(), spot(), pencil, std.sys.Clock.now()))
+    app.last = std.sys.Clock.now()
+}
+
+fn App.close_viewer(mut app: App) needs { Desk, std.sys.Clock, std.sys.Fs } {
+    if app.viewers.is_empty() { return }
+    if app.viewers[0].unsaved {
+        let marked: Option<screen.Picture> = try app.viewers[0].finished()
+        if marked is .Some(picture) { let _ = app.remember(picture) }
+    }
+    app.viewers = []
+    Desk.hide(.Viewer)
+}
+
+/// Pins a picture where it was taken, or in the middle.
+fn App.pin(mut app: App, picture: screen.Picture, area: Option<screen.Rect>) needs { Desk, std.sys.Clock } {
+    let place = spot().area
+    let x = place.x + (place.width - picture.width.to_i32()) / 2
+    let y = place.y + (place.height - picture.height.to_i32()) / 2
+    if area is .Some(at) { x = at.x; y = at.y }
+    Desk.pin(picture, x, y) catch { e => { app.trouble(e.message()); return } }
+    app.say("Pinned", "Wheel resizes, right click closes", .Done)
+}
+
+/// Asks where to save a picture. True once it's being written.
+fn App.save_picture(mut app: App, surface: Surface, picture: screen.Picture) -> bool needs { Desk, std.sys.Clock, std.sys.Fs } {
+    let name = app.name_of(app.current)
+    let path = Desk.save_as(surface, false, if name.is_empty() { "Snip ${app.next_name()}" } else { name }) catch { _ => return false }
+    Desk.save(picture, path) catch { e => { app.trouble(e.message()); return false } }
+    app.say("Saved", last_part(path), .Done)
+    true
+}
+
+priv fn last_part(path: str) -> str {
+    let parts = std.text.split(path, "/")
+    parts[parts.len() - 1].clone()
+}
+
+fn App.handle_notice(mut app: App, event: Event) needs { Desk, std.sys.Clock, std.sys.Fs } {
+    app.painted = true
+    if event is .Move { .. } { app.held = true }
+    if event is .Leave { app.held = false; app.until = std.num.max(app.until, std.sys.Clock.now() + 1500 * MILLI) }
+    let notice = if app.notice is .Some(open) { open.places() } else { return }
+    let clicked = app.notice_buttons.handle(event, [area for (_, area) in notice])
+    if clicked is .Some(i) {
+        let (act, _) = notice[i]
+        // It goes away, with everything it knows.
+        let picture: Option<screen.Picture> = .None
+        let place: Option<screen.Rect> = .None
+        let video = ""
+        if app.notice is .Some(open) {
+            match open.subject {
+                .Picture { picture: found, area } => { picture = .Some(found.clone()); place = area }
+                .Video { path } => { video = path.clone() }
+                .Nothing => {}
+            }
+        }
+        app.notice = .None
+        Desk.hide(.Notice)
+        match act {
+            .Play => app.try_open(video, .AsUsual),
+            .Folder => app.try_open(video, .InItsFolder),
+            other => {
+                if picture is .Some(shot) {
+                    match other { .Expand => app.view(shot, .None), .Save => { let _ = app.save_picture(.Notice, shot) }, _ => app.pin(shot, place) }
+                }
+            }
+        }
+    }
+}
+
+fn App.try_open(mut app: App, path: str, how: Opening) needs { Desk, std.sys.Clock } { Desk.open(path, how) catch { _ => app.trouble("that file can't be opened") } }
+
+fn App.handle_viewer(mut app: App, event: Event) needs { Desk, screen.Clipboard, std.sys.Clock, std.sys.Fs } {
+    if app.viewers.is_empty() { return }
+    if event is .Blur { app.close_viewer(); return }
+    if event is .Wheel { by } {
+        let middle = app.viewers[0].view()
+        // The wheel doesn't say where the pointer is, but the last move did.
+        let at = app.viewers[0].pointer ?? ((middle.x + middle.w / 2.0).to_i32(), (middle.y + middle.h / 2.0).to_i32())
+        let (x, y) = at
+        app.viewers[0].zoom_by(if by > 0 { 1.2 } else { 1.0 / 1.2 }, x, y)
+        app.viewers[0].dirty = true
+        return
+    }
+    if event is .Down { x, y } {
+        if app.viewers[0].moves_window(x, y) {
+            let moved: Option<screen.Rect> = try Desk.drag(.Viewer)
+            if moved is .Some(at) { app.viewers[0].x = at.x; app.viewers[0].y = at.y }
+            return
+        }
+    }
+    if app.viewers[0].handle(event) is .Some(act) {
+        if act == .Close { app.close_viewer(); return }
+        let picture = app.viewers[0].finished() catch { e => { app.trouble(e.message()); return } }
+        match act {
+            .Copy => {
+                screen.Clipboard.write(picture) catch { _ => { app.viewers[0].hint = "The clipboard is busy"; return } }
+                app.viewers[0].hint = "Copied"
+                app.viewers[0].unsaved = false
+            }
+            .Save => { if app.save_picture(.Viewer, picture) { app.viewers[0].hint = "Saved"; app.viewers[0].unsaved = false } }
+            _ => { app.pin(picture, .None); app.viewers[0].unsaved = false }
+        }
+        app.viewers[0].dirty = true
+    }
+}
+
+// ---- Recordings
+
+/// Starts a recording, or stops the one that runs.
+fn App.record(mut app: App) needs { Desk, screen.Screen, std.sys.Clock, std.sys.Fs } {
+    if app.take.is_some() { app.stop_take(); return }
+    if app.job.is_some() { app.trouble("a macro is running"); return }
+    let answer = try Desk.choose(app.panel.settings.video)
+    if answer is .Err(e) { if e != .Cancelled { app.trouble(e.message()) } }
+    if answer is .Ok((first, chosen, video)) {
+        if video != app.panel.settings.video { app.panel.settings.video = video; app.save() }
+        let area = one_monitor(chosen)
+        app.look_at(area)
+        let source = std.mem.take(mut app.source) ?? Source { program: "", title: "", whole: false }
+        let title = if app.panel.settings.names { source.name([]) } else { "" }
+        if area.width < 32 || area.height < 32 { app.trouble("that area is too small to record"); return }
+        let folder = app.videos()
+        std.sys.Fs.make_dir_all(folder.clone()) catch { _ => { app.trouble("the folder for videos can't be used"); return } }
+        let path = free_path(folder, if title.is_empty() { "Recording ${app.next_name()}" } else { title }, ".mp4")
+        Desk.record(area, path, video, app.panel.settings.devices) catch { e => { app.trouble(e.message()); return } }
+        Desk.outline(.Some(area))
+        app.take = .Some(Take { path, thumb: try first.shrink_to(320), stopping: false })
+        app.show_bar("Starting…", false)
+    }
+}
+
+/// The part on the monitor with its middle, in even numbers, as video needs.
+priv fn one_monitor(area: screen.Rect) -> screen.Rect needs { screen.Screen } {
+    let out = area
+    let monitors: Vec<screen.Monitor> = screen.Screen.monitors() catch { _ => [] }
+    for monitor in monitors {
+        if monitor.area.contains(area.center()) { out = area.overlap(monitor.area) ?? area }
+    }
+    out.width = out.width / 2 * 2
+    out.height = out.height / 2 * 2
+    out
+}
+
+fn App.stop_take(mut app: App) needs { Desk, std.sys.Clock } {
+    if app.take is .Some(take) {
+        if take.stopping { return }
+        app.take = .Some(Take { path: take.path.clone(), thumb: take.thumb.clone(), stopping: true })
+        Desk.record_stop()
+        app.show_bar("Saving…", false)
+    }
+}
+
+/// A recording runs now, or ended.
+fn App.recorded(mut app: App, started: bool, well: bool, missing: u32) needs { Desk, std.sys.Clock, std.sys.Fs } {
+    let (path, thumb, stopping) = if app.take is .Some(take) { (take.path.clone(), take.thumb.clone(), take.stopping) } else { return }
+    if started {
+        if stopping { return }
+        let words = recording_words(app.panel.settings.video, app.panel.settings.devices.program.name, missing)
+        // It ran already, so only what is missing changed.
+        if app.bar.timed { app.bar.words = words; app.bar.dirty = true } else { app.show_bar(words, true) }
+        return
+    }
+    app.take = .None
+    Desk.outline(.None)
+    app.hide_bar()
+    if !well { app.trouble("the recording couldn't be saved"); return }
+    let folder = app.recent()
+    let name = app.next_name()
+    let _: Option<()> = try {
+        std.sys.Fs.make_dir_all(folder.clone())?
+        std.sys.Fs.write_atomic("$folder/$name.video", std.bytes.of_str(path))?
+        if thumb is .Some(picture) { Desk.save(picture, "$folder/$name.thumb")? }
+    }
+    std.sys.Fs.write_atomic("$folder/$name.name", std.bytes.of_str(without_ending(last_part(path)))) catch { _ => {} }
+    app.make_room()
+    app.reload_shots()
+    let copied = match try Desk.copy_file(path) { .Ok(_) => true, .Err(_) => false }
+    let art = if thumb is .Some(picture) { small(picture) } else { Art.Done }
+    app.offer("Recording saved", if copied { "Copied, ready to paste" } else { last_part(path) }, art, .Video { path })
+}
+
+/// What the bar says. Something that doesn't work is worth knowing before the recording is over.
+priv fn recording_words(video: Video, program: str, missing: u32) -> str {
+    if missing & 4 != 0 { return if missing & 1 != 0 { "No sound works" } else { "No microphone found" } }
+    if missing & 1 != 0 { return "No computer sound" }
+    if missing & 16 != 0 { return "Webcam is blocked" }
+    if missing & 8 != 0 { return "No webcam found" }
+    if missing & 32 != 0 { return "Waiting for $program" }
+    if missing & 64 != 0 { return "Using another mic" }
+    if video.webcam {
+        return if video.sound && video.microphone { "Webcam, sound and mic" } else if video.sound { "Webcam and sound" } else if video.microphone { "Webcam and microphone" } else { "Webcam is on" }
+    }
+    if video.sound && video.microphone { "Sound and microphone" } else if video.sound { "Recording with sound" } else if video.microphone { "With microphone" } else { "Recording" }
+}
+
+// ---- The bar
+
+fn App.show_bar(mut app: App, words: str, timed: bool) needs { Desk, std.sys.Clock } {
+    if !app.bar.open { app.bar.spot = spot(); app.bar.buttons = Buttons.new() }
+    app.bar.open = true
+    app.bar.words = words.clone()
+    app.bar.timed = timed
+    app.bar.since = std.sys.Clock.now()
+    app.bar.dirty = true
+}
+
+fn App.hide_bar(mut app: App) needs { Desk } { app.bar.open = false; app.bar.dirty = false; Desk.hide(.Bar) }
+
+priv const STOP_BUTTON: Box = Box { x: 278.0, y: 34.0, w: 64.0, h: 30.0 }
+
+fn App.handle_bar(mut app: App, event: Event) needs { Desk, std.sys.Clock, std.sys.Fs } {
+    if !app.bar.open { return }
+    app.bar.dirty = true
+    if app.bar.buttons.handle(event, [STOP_BUTTON]).is_some() { if app.take.is_some() { app.stop_take() } else { app.stop_job() } }
+}
+
+fn Bar.present(mut b: Bar, now: u64, seconds: f32) needs { Desk } {
+    if !b.open || (!b.dirty && !b.timed) { return }
+    b.dirty = b.buttons.animate(seconds, 1)
+    Desk.begin(.Bar, BAR_WIDE, BAR_HIGH, b.spot.scale)
+    let body = Box { x: MARGIN, y: MARGIN, w: 328.0, h: 50.0 }
+    shadow(body, 14.0)
+    round(body, 14.0, PANEL_TOP, PANEL_BOTTOM, EDGE)
+    logo(body.x + 14.0, body.y + 14.0, 22.0)
+    let x = body.x + 46.0
+    if b.timed {
+        let whole = (now - b.since) / (1000 * MILLI)
+        let rest = whole % 60
+        Desk.text("${whole / 60}:${if rest < 10 { "0" } else { "" }}$rest", x, body.y, 48.0, body.h, 14.0, true, .Left, INK)
+        x += 46.0
+    }
+    Desk.text(b.words, x, body.y, STOP_BUTTON.x - x - 6.0, body.h, 13.0, false, .Left, if b.timed { QUIET } else { INK })
+    word_button(b.buttons.area(0, STOP_BUTTON), b.buttons.lit(0), .Square, "Stop", true)
+    let Spot { area, scale } = b.spot
+    Desk.show(.Bar, area.x + (area.width - pixels(BAR_WIDE, scale)) / 2, area.y + area.height - pixels(BAR_HIGH - 10, scale), 255)
+}
+
+// ---- The library
+
+fn App.open_library(mut app: App, page: Page) needs { Desk, std.sys.Clock, std.sys.Fs } {
+    let now = std.sys.Clock.now()
+    app.library.turn_to(page)
+    app.library.macros = load_macros(app.macros())
+    if app.library.open { Desk.front(.Library); app.reload_shots(); return }
+    app.library.open = true
+    app.library.since = now
+    app.last = now
+    app.reload_shots()
+    if !app.library.placed {
+        let at = spot()
+        app.library.spot = at
+        app.library.x = at.area.x + (at.area.width - pixels(888, at.scale)) / 2
+        app.library.y = at.area.y + (at.area.height - pixels(608, at.scale)) / 2
+        app.library.placed = true
+    }
+}
+
+fn App.close_library(mut app: App) needs { Desk } {
+    app.end_binding()
+    app.library.open = false
+    app.library.dirty = false
+    app.library.shots = [] // no need to keep the pictures in memory
+    Desk.hide(.Library)
+}
+
+fn App.handle_library(mut app: App, event: Event) needs { Desk, input.Clipboard, screen.Screen, screen.Reader, screen.Clipboard, std.sys.Clock, std.sys.Fs } {
+    if !app.library.open { return }
+    if event is .Blur { app.close_library(); return }
+    if event is .Key { code, modifiers } {
+        if app.library.binding is .Some(at) { app.bind_macro(at, code.to_u32(), modifiers); return }
+        if code == 27 { if app.library.page == .Guide { app.library.turn_to(.Macros) } else { app.close_library() }; return }
+    }
+    if event is .Down { x, y } {
+        app.end_binding()
+        if app.library.moves_window(x, y) {
+            let moved: Option<screen.Rect> = try Desk.drag(.Library)
+            if moved is .Some(at) { app.library.x = at.x; app.library.y = at.y }
+            return
+        }
+    }
+    let act = app.library.handle(event)
+    if act is .Some(what) {
+        match what {
+            .Go { page } => app.library.turn_to(page),
+            .Snip => { app.close_library(); app.run_tool(.Snip) }
+            .Minimize => Desk.minimize(.Library),
+            .Close => app.close_library(),
+            .NewMacro => app.new_macro(),
+            .RecordMacro => app.learn(),
+            .Discord => { let _ = app.ask_discord() }
+            .NewPhrase => app.edit_phrase(.None),
+            .Item { at, act: item } => {
+                match app.library.page {
+                    .Recent => app.use_shot(at, item),
+                    .Macros => app.use_macro(at, item),
+                    .Guide => {
+                        let (_, line, _) = guide()[at]
+                        match try input.Clipboard.write(line) { .Ok(_) => { app.library.hint = "Copied. Paste it into a macro" }, .Err(_) => { app.library.hint = "The clipboard is busy" } }
+                    }
+                    .Phrases => { if item == .Edit { app.edit_phrase(.Some(at)) } else { app.library.phrases.remove(at) catch { _ => return }; app.save_phrases() } }
+                }
+            }
+        }
+    }
+}
+
+fn App.use_shot(mut app: App, at: u64, act: ItemAct) needs { Desk, screen.Clipboard, std.sys.Clock, std.sys.Fs } {
+    if at >= app.library.shots.len() { return }
+    let name = app.library.shots[at].name.clone()
+    let folder = app.recent()
+    if app.library.shots[at].video is .Some(found) {
+        let path = found.clone()
+        match act {
+            .Open => app.try_open(path, .AsUsual),
+            .Folder => app.try_open(path, .InItsFolder),
+            .Copy => match try Desk.copy_file(path) { .Ok(_) => { app.library.hint = "Copied, ready to paste" }, .Err(_) => { app.library.hint = "The clipboard is busy" } },
+            _ => {
+                // If it's gone already, only forget it.
+                let there = std.sys.Fs.exists(path) catch { _ => false }
+                if there { Desk.recycle(path) catch { _ => { app.library.hint = "It's in use somewhere"; return } } }
+                forget_shot(folder, name)
+                app.library.hint = "Moved to the recycle bin"
+                app.reload_shots()
+            }
+        }
+        return
+    }
+    if act == .Delete {
+        Desk.recycle("$folder/$name.png") catch { _ => {} }
+        forget_shot(folder, name)
+        app.library.hint = "Moved to the recycle bin"
+        app.reload_shots()
+        return
+    }
+    app.current = name.clone()
+    let picture = try { screen.Picture.decode(std.sys.Fs.read("$folder/$name.png")?)? } catch { _ => { app.library.hint = "This picture can't be read"; return } }
+    match act {
+        .Copy => match try screen.Clipboard.write(picture) { .Ok(_) => { app.library.hint = "Copied" }, .Err(_) => { app.library.hint = "The clipboard is busy" } },
+        .Pin => app.pin(picture, .None),
+        .Save => { let _ = app.save_picture(.Library, picture) }
+        _ => app.view(picture, .None),
+    }
+}
+
+// ---- Macros
+
+fn App.use_macro(mut app: App, at: u64, act: ItemAct) needs { Desk, std.sys.Clock, std.sys.Fs } {
+    if at >= app.library.macros.len() { return }
+    let name = app.library.macros[at].name.clone()
+    let path = "${app.macros()}/$name.macro"
+    match act {
+        .Run => app.run_macro(name),
+        .Bind => {
+            app.release_all()
+            app.library.hint = ""
+            app.library.binding = .Some(at)
+        }
+        .Edit => app.edit_macro(name),
+        _ => {
+            Desk.recycle(path) catch { _ => { app.library.hint = "It's in use somewhere"; return } }
+            app.release_all()
+            app.panel.settings.macros.retain { m => m.name != name }
+            app.claim_all()
+            app.save()
+            app.library.hint = "Moved to the recycle bin"
+            app.library.macros = load_macros(app.macros())
+        }
+    }
+}
+
+/// The next key while the shortcut of a macro is being changed.
+fn App.bind_macro(mut app: App, at: u64, key: u32, modifiers: u32) needs { Desk, std.sys.Fs } {
+    app.library.dirty = true
+    if at >= app.library.macros.len() { app.end_binding(); return }
+    let name = app.library.macros[at].name.clone()
+    let place = app.panel.settings.macros.len()
+    for i in 0..app.panel.settings.macros.len() { if app.panel.settings.macros[i].name == name { place = i } }
+    let wanted = match app.judge(MACRO_IDS + place.to_i32(), key, modifiers) {
+        .Waiting => return,
+        .Cancel => { app.library.hint = ""; app.end_binding(); return }
+        .Refused { why } => { app.library.hint = why.clone(); return }
+        .Clear => NO_SHORTCUT,
+        .Wanted { shortcut } => shortcut,
+    }
+    app.release_all()
+    app.panel.settings.macros.retain { m => m.name != name }
+    if wanted.key != 0 { app.panel.settings.macros.push(MacroKey { name, shortcut: wanted }) }
+    app.library.hint = ""
+    app.end_binding()
+    app.save()
+}
+
+/// Asks, with text shortcuts off, so they can be typed.
+fn App.ask(mut app: App, title: str, yes: str, fields: [Field]) -> Option<Vec<str>> needs { Desk } {
+    Desk.child_end(1)
+    let answer: Option<Vec<str>> = try Desk.ask(.Library, title, yes, fields)
+    app.start_phrases()
+    app.library.dirty = app.library.open
+    answer
+}
+
+priv const FIRST_MACRO: str = "# One step on each line, like these:\n#   use \"Notepad\"\n#   click \"File\"\n#   type \"Hello {name}\"\n#   press ctrl+s\n#   wait for \"Saved\" up to 30 seconds\n#   screenshot\n#   discord \"Saved it\" with screenshot\n"
+
+fn App.new_macro(mut app: App) needs { Desk, std.sys.Clock, std.sys.Fs } {
+    if app.ask_name("New macro") is .Some(name) {
+        if app.write_macro(name, FIRST_MACRO) { app.edit_macro(name) }
+    }
+}
+
+/// The name of a macro that doesn't exist yet.
+fn App.ask_name(mut app: App, title: str) -> Option<str> needs { Desk, std.sys.Clock, std.sys.Fs } {
+    let words = title.clone()
+    let typed = ""
+    while true {
+        let answer = app.ask(words, "Save", [Field { label: "Name", kind: .Line, text: typed }])
+        if answer is .Some(parts) {
+            typed = parts[0].clone()
+            let name = file_name(typed)
+            if name.is_empty() { words = "It needs a name" }
+            else if std.sys.Fs.exists("${app.macros()}/$name.macro") catch { _ => false } { words = "There is one with that name" }
+            else { return .Some(name) }
+        } else { return .None }
+    }
+    .None
+}
+
+fn App.write_macro(mut app: App, name: str, text: str) -> bool needs { Desk, std.sys.Clock, std.sys.Fs } {
+    let folder = app.macros()
+    let done = try { std.sys.Fs.make_dir_all(folder.clone())?; std.sys.Fs.write_atomic("$folder/$name.macro", std.bytes.of_str(text))? }
+    if done is .Err(_) { app.trouble("the macro couldn't be saved"); return false }
+    app.library.macros = load_macros(folder)
+    app.library.dirty = app.library.open
+    true
+}
+
+/// Shows a macro's steps in a text editor.
+fn App.edit_macro(mut app: App, name: str) needs { Desk, std.sys.Clock } { app.try_open("${app.macros()}/$name.macro", .AsText) }
+
+fn App.run_macro(mut app: App, name: str) needs { Desk, std.sys.Clock, std.sys.Fs } {
+    if app.busy() { return }
+    let text: Option<str> = try std.sys.Fs.read_text("${app.macros()}/$name.macro")
+    let .Some(found) = text else { app.trouble("$name can't be read"); return }
+    let steps = automate.Macro.parse(found) catch { e => { app.trouble("line ${e.line}: ${e.message}"); return } }
+    if steps.steps.is_empty() { app.trouble("$name has no steps yet"); return }
+    let names = blanks(steps)
+    let values: Vec<(str, str)> = []
+    if names.contains(automate.DISCORD) {
+        // It's the same each time, so it's only asked once.
+        if app.panel.settings.discord.is_empty() && !app.ask_discord() { return }
+        if app.panel.settings.discord.is_empty() { return }
+        values.push((automate.DISCORD.clone(), app.panel.settings.discord.clone()))
+        names.retain { n => n != automate.DISCORD }
+    }
+    if !names.is_empty() {
+        let fields = [Field { label: blank.clone(), kind: if std.text.lower(blank).contains("password") { Kind.Secret } else { Kind.Line }, text: "" } for blank in names]
+        let answer = app.ask(name, "Run", fields)
+        let .Some(parts) = answer else { return }
+        for i in 0..names.len() { values.push((names[i].clone(), if i < parts.len() { parts[i].clone() } else { "" })) }
+    }
+    let shelf = Shelf { pictures: app.pictures(), recent: app.recent(), names: app.panel.settings.names }
+    app.start_job("run", work_text(shelf, values, found), name, false)
+}
+
+/// Asks where `discord` steps post. False if the user changed their mind.
+fn App.ask_discord(mut app: App) -> bool needs { Desk, std.sys.Fs } {
+    let title = "Where should macros post?"
+    let typed = app.panel.settings.discord.clone()
+    while true {
+        let answer = app.ask(title, "Save", [Field { label: "Webhook link, from a Discord channel's settings > Integrations", kind: .Line, text: typed }])
+        let .Some(parts) = answer else { return false }
+        typed = std.text.trim(parts[0])
+        if typed.is_empty() || automate.is_webhook(typed) { break }
+        title = "That isn't a Discord webhook link"
+    }
+    app.panel.settings.discord = typed.clone()
+    app.library.hint = if typed.is_empty() { "Discord is off" } else { "Saved. Macros can post now" }
+    app.save()
+    true
+}
+
+/// Records what the user does as a macro.
+fn App.learn(mut app: App) needs { Desk, std.sys.Clock } {
+    if !app.busy() { app.start_job("watch", "", "Recording macro", true) }
+}
+
+/// One thing at a time on the screen.
+fn App.busy(mut app: App) -> bool needs { Desk, std.sys.Clock } {
+    if app.job.is_some() { app.trouble("another macro is running"); return true }
+    if app.take.is_some() { app.trouble("stop the recording first"); return true }
+    false
+}
+
+fn App.start_job(mut app: App, mode: str, given: str, name: str, learning: bool) needs { Desk, std.sys.Clock } {
+    // Our windows would be in the way.
+    if app.library.open { app.close_library() }
+    app.clear_screen()
+    Desk.child(0, mode, given) catch { e => { app.trouble(e.message()); return } }
+    app.job = .Some(Job { name: name.clone(), learning, stopping: false })
+    app.show_bar(name, true)
+}
+
+/// Asks the macro to stop. A second time, it doesn't ask.
+fn App.stop_job(mut app: App) needs { Desk, std.sys.Clock, std.sys.Fs } {
+    if app.job is .Some(job) {
+        if job.stopping {
+            Desk.child_end(0)
+            app.job = .None
+            app.hide_bar()
+            app.say("Stopped", "", .Done)
+            return
+        }
+        app.job = .Some(Job { name: job.name.clone(), learning: job.learning, stopping: true })
+        Desk.child_stop(0)
+        app.show_bar("Stopping…", false)
+    }
+}
+
+/// The second copy is done.
+fn App.ended(mut app: App, slot: u32) needs { Desk, std.sys.Clock, std.sys.Fs } {
+    let (code, words) = Desk.child_result(slot) catch { _ => return }
+    if slot == 2 { app.named(if code == 0 { std.text.trim(words) } else { "" }); return }
+    if slot != 0 { if code != 0 { app.trouble("text shortcuts stopped working") }; return }
+    let (name, learning) = if app.job is .Some(job) { (job.name.clone(), job.learning) } else { return }
+    app.job = .None
+    app.hide_bar()
+    if learning {
+        if code != 0 { app.trouble(words); return }
+        if std.text.trim(words).is_empty() { app.say("Nothing recorded", "Click or type something next time", .Done); return }
+        app.open_library(.Macros)
+        app.paint()
+        if app.ask_name("Save this macro") is .Some(chosen) { if app.write_macro(chosen, words) { app.library.hint = "Saved. Try it with Run" } }
+        return
+    }
+    if code == STOPPED.to_u32() { app.say("Stopped", name, .Done) } else if code == 0 { app.say("Macro finished", name, .Done) }
+    else { app.trouble(if words.is_empty() { "$name ended early" } else { words }) }
+}
+
+// ---- Text shortcuts
+
+/// Listens for them in a second copy, and only if there are any.
+fn App.start_phrases(app: App) needs { Desk } {
+    Desk.child_end(1)
+    if !app.library.phrases.is_empty() { Desk.child(1, "phrases", phrases_text(app.library.phrases)) catch { _ => {} } }
+}
+
+fn App.save_phrases(mut app: App) needs { Desk, std.sys.Fs } {
+    let done = try { std.sys.Fs.make_dir_all(app.folder.clone())?; std.sys.Fs.write_atomic(app.phrases_path(), std.bytes.of_str(phrases_text(app.library.phrases)))? }
+    if done is .Err(_) { app.library.hint = "Couldn't save that" }
+    app.library.dirty = app.library.open
+    app.start_phrases()
+}
+
+fn App.edit_phrase(mut app: App, at: Option<u64>) needs { Desk, std.sys.Clock, std.sys.Fs } {
+    let trigger = ""
+    let text = ""
+    if at is .Some(i) { if i < app.library.phrases.len() { trigger = app.library.phrases[i].trigger.clone(); text = app.library.phrases[i].text.clone() } }
+    let title = if at.is_some() { "Change text shortcut" } else { "New text shortcut" }
+    while true {
+        let answer = app.ask(title, "Save", [
+            Field { label: "When I type (start with : or ; so it's never a word)", kind: .Line, text: trigger.clone() },
+            Field { label: "Put this instead", kind: .Lines, text: text.clone() },
+        ])
+        let .Some(parts) = answer else { return }
+        trigger = std.text.trim(parts[0])
+        text = parts[1].clone()
+        let used = false
+        for i in 0..app.library.phrases.len() { if app.library.phrases[i].trigger == trigger && at != .Some(i) { used = true } }
+        if trigger.len() < 2 { title = "Two characters or more" }
+        else if trigger.contains(" ") || trigger.contains("\t") { title = "Leave out the spaces" }
+        else if text.is_empty() { title = "There is no text yet" }
+        else if used { title = "You have that one already" }
+        else { break }
+    }
+    let phrase = Phrase { trigger, text }
+    if at is .Some(i) { app.library.phrases[i] = phrase } else { app.library.phrases.push(phrase) }
+    app.save_phrases()
+}

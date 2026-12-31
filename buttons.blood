@@ -1,0 +1,81 @@
+/// Buttons that light up under the pointer. The windows say where they are; this knows which one is meant.
+namespace toolbox
+
+/// How lit and how pushed in a control looks, moving toward where it should be.
+@derive(Copy)
+struct Glow { lit: f32, pushed: f32 }
+
+/// Buttons are known by their place in a list. Later ones stand on top of earlier ones.
+struct Buttons { hover: Option<u64>, pressed: Option<u64>, focus: Option<u64>, glows: Vec<Glow> }
+
+fn Buttons.new() -> Buttons { Buttons { hover: .None, pressed: .None, focus: .None, glows: [] } }
+
+priv fn at_point(areas: [Box], x: i32, y: i32) -> Option<u64> {
+    let i = areas.len()
+    while i > 0 {
+        i -= 1
+        if areas[i].holds(x.to_f32(), y.to_f32()) { return .Some(i) }
+    }
+    .None
+}
+
+/// The button that was clicked, if any.
+fn Buttons.handle(mut b: Buttons, event: Event, areas: [Box]) -> Option<u64> {
+    match event {
+        .Move { x, y } => { b.hover = at_point(areas, x, y) }
+        .Leave => { b.hover = .None }
+        .Down { x, y } => { b.hover = at_point(areas, x, y); b.pressed = b.hover; b.focus = .None }
+        .Up { x, y } => {
+            let clicked = b.pressed
+            b.hover = at_point(areas, x, y)
+            b.pressed = .None
+            if clicked == b.hover { return clicked }
+        }
+        .Key { code: 9, modifiers } => {
+            if areas.is_empty() { return .None }
+            let forward = modifiers & 4 == 0
+            b.focus = if b.focus is .Some(at) { .Some((at + (if forward { 1 } else { areas.len() - 1 })) % areas.len()) }
+                else { .Some(if forward { 0 } else { areas.len() - 1 }) }
+        }
+        .Key { code, .. } => {
+            if code == 13 || code == 32 {
+                if b.focus is .Some(at) { if at < areas.len() { return .Some(at) } }
+            }
+        }
+        _ => {}
+    }
+    .None
+}
+
+/// Moves everything on by this much time. True if something still moves.
+fn Buttons.animate(mut b: Buttons, seconds: f32, count: u64) -> bool {
+    while b.glows.len() < count { b.glows.push(Glow { lit: 0.0, pushed: 0.0 }) }
+    let still = true
+    for i in 0..b.glows.len() {
+        let lit: f32 = if b.hover == .Some(i) || b.focus == .Some(i) { 1.0 } else { 0.0 }
+        let pushed: f32 = if b.pressed == .Some(i) && b.hover == .Some(i) { 1.0 } else { 0.0 }
+        if !approach(mut b.glows[i].lit, lit, seconds, 16.0) { still = false }
+        if !approach(mut b.glows[i].pushed, pushed, seconds, 30.0) { still = false }
+    }
+    !still
+}
+
+fn Buttons.lit(b: Buttons, i: u64) -> f32 { if i < b.glows.len() { b.glows[i].lit } else { 0.0 } }
+
+/// Where a button is drawn: a little smaller while it's held down.
+fn Buttons.area(b: Buttons, i: u64, area: Box) -> Box { if i < b.glows.len() { area.shrunk(b.glows[i].pushed * 1.5) } else { area } }
+
+/// A square button with only an icon.
+priv fn icon_button(area: Box, lit: f32, kind: Icon, chosen: bool) needs { Desk } {
+    let back = if chosen { 0xFF3A2026 } else { faded(TILE_HOT, lit) }
+    round(area, 8.0, back, back, if chosen { 0xFF8A2A36 } else { CLEAR })
+    let size: f32 = 18.0
+    icon(kind, area.x + (area.w - size) / 2.0, area.y + (area.h - size) / 2.0, size, if chosen { RED_LIGHT } else { mixed(0xFFD7D8DE, RED, lit) })
+}
+
+/// A button with an icon and a word. The most important one is red.
+priv fn word_button(area: Box, lit: f32, kind: Icon, words: str, red: bool) needs { Desk } {
+    if red { round(area, 9.0, mixed(RED_LIGHT, 0xFFFF5663, lit), mixed(RED_DEEP, 0xFFD0152C, lit), 0x30FFFFFF) } else { card(area, lit) }
+    icon(kind, area.x + 9.0, area.y + (area.h - 16.0) / 2.0, 16.0, if red { 0xFFFFFFFF } else { mixed(0xFFD7D8DE, RED, lit) })
+    Desk.text(words, area.x + 30.0, area.y, area.w - 33.0, area.h, 12.0, red, .Left, 0xFFFFFFFF)
+}

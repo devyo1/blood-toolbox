@@ -1,0 +1,419 @@
+/// The desktop as the toolbox sees it: its own windows, its tray icon and its shortcuts.
+namespace toolbox
+
+@derive(Eq, Show)
+pub enum Problem { Running, Taken, Cancelled, Failed { code: i32 } }
+
+pub fn Problem.message(p: Problem) -> str {
+    match p {
+        .Running => "it's already running",
+        .Taken => "another program uses this shortcut",
+        .Cancelled => "cancelled",
+        .Failed { code } => "Windows refused (code $code)",
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub enum Event { Nothing, Hotkey { id: i32 }, Open, Move { x: i32, y: i32 }, Down { x: i32, y: i32 }, Up { x: i32, y: i32 }, Leave, Key { code: i32, modifiers: u32 }, Blur,
+    /// Positive is up, 120 for each notch.
+    Wheel { by: i32 },
+    /// A recording runs now, or it ended and its file is ready if all went well. `missing` says what
+    /// doesn't work, and there is another event if that changes: 1 what the speakers play, 4 the microphone,
+    /// 8 the webcam, 16 Windows' settings forbid the webcam, 32 the program to hear isn't open, 64 another
+    /// microphone is used, as the chosen one isn't there.
+    Recorded { started: bool, well: bool, missing: u32 },
+    /// A picture was written, or couldn't be.
+    Saved { well: bool },
+    /// A second copy of the toolbox ended.
+    Ended { slot: u32 },
+    Quit }
+
+@derive(Copy)
+@repr(C)
+priv struct RawEvent { kind: i32, surface: i32, x: i32, y: i32 }
+
+@derive(Copy)
+@repr(C)
+priv struct RawArea { x: i32, y: i32, width: i32, height: i32 }
+
+/// The C functions in `native/`.
+pub extern service Native {
+    fn start() -> i32 = "blood_toolbox_start"
+    fn stop() = "blood_toolbox_stop"
+    fn hotkey(id: i32, modifiers: u32, key: u32) -> i32 = "blood_toolbox_hotkey"
+    fn release(id: i32) = "blood_toolbox_release"
+    fn ink(amount: f32) -> i32 = "blood_toolbox_ink"
+    fn next(timeout_ms: i32, mut out: RawEvent) -> i32 = "blood_toolbox_next"
+    fn work_area(mut out: RawArea, mut scale: i32) -> i32 = "blood_toolbox_work_area"
+    fn begin(surface: u32, width: i32, height: i32, scale: i32) -> i32 = "blood_toolbox_begin"
+    fn path(steps: [f32], top: u32, bottom: u32, stroke: u32, thickness: f32) -> i32 = "blood_toolbox_path"
+    fn text(text: [u8], x: f32, y: f32, width: f32, height: f32, size: f32, bold: u32, align: u32, color: u32) -> i32 = "blood_toolbox_text"
+    fn image(pixels: [u8], width: u32, height: u32, x: f32, y: f32, w: f32, h: f32, radius: f32) -> i32 = "blood_toolbox_image"
+    fn show(surface: u32, x: i32, y: i32, opacity: u32, activate: u32) -> i32 = "blood_toolbox_show"
+    fn hide(surface: u32) -> i32 = "blood_toolbox_hide"
+    fn snip(mode: u32, mut out: RawArea) -> i32 = "blood_toolbox_snip"
+    fn choose(mut parts: u32, mut out: RawArea) -> i32 = "blood_toolbox_choose"
+    fn snip_pixels(mut out: [u8]) -> i32 = "blood_toolbox_snip_pixels"
+    fn clip(x: f32, y: f32, width: f32, height: f32) -> i32 = "blood_toolbox_clip"
+    fn drag(surface: u32, mut out: RawArea) -> i32 = "blood_toolbox_drag"
+    fn minimize(surface: u32) = "blood_toolbox_minimize"
+    fn front(surface: u32) = "blood_toolbox_front"
+    fn begin_picture(width: u32, height: u32) -> i32 = "blood_toolbox_begin_picture"
+    fn end_picture(mut out: [u8]) -> i32 = "blood_toolbox_end_picture"
+    fn record(area: RawArea, path: [u8], flags: u32, sources: [u8]) -> i32 = "blood_toolbox_record"
+    fn sources(kind: u32, mut out: [u8], mut used: u64) -> i32 = "blood_toolbox_sources"
+    fn record_stop() = "blood_toolbox_record_stop"
+    fn outline(x: i32, y: i32, width: i32, height: i32) -> i32 = "blood_toolbox_outline"
+    fn pin(pixels: [u8], width: u32, height: u32, x: i32, y: i32) -> i32 = "blood_toolbox_pin"
+    fn ask(surface: u32, question: [u8], mut out: [u8], mut used: u64) -> i32 = "blood_toolbox_ask"
+    fn save(pixels: [u8], width: u32, height: u32, path: [u8]) -> i32 = "blood_toolbox_save"
+    fn save_as(surface: u32, video: u32, name: [u8], mut out: [u8], mut used: u64) -> i32 = "blood_toolbox_save_as"
+    fn folder(which: u32, mut out: [u8], mut used: u64) -> i32 = "blood_toolbox_folder"
+    fn pick_folder(surface: u32, from: [u8], mut out: [u8], mut used: u64) -> i32 = "blood_toolbox_pick_folder"
+    fn open(path: [u8], how: u32) -> i32 = "blood_toolbox_open"
+    fn recycle(path: [u8]) -> i32 = "blood_toolbox_recycle"
+    fn copy_file(path: [u8]) -> i32 = "blood_toolbox_copy_file"
+    fn child(slot: u32, mode: [u8], given: [u8]) -> i32 = "blood_toolbox_child"
+    fn child_result(slot: u32, mut code: u32, mut out: [u8], mut used: u64) -> i32 = "blood_toolbox_child_result"
+    fn child_stop(slot: u32) = "blood_toolbox_child_stop"
+    fn child_end(slot: u32) = "blood_toolbox_child_end"
+    fn autostart(mut on: u32) -> i32 = "blood_toolbox_autostart"
+    fn set_autostart(on: u32) -> i32 = "blood_toolbox_set_autostart"
+}
+
+/// Whether the first copy of the toolbox asked this second one to stop.
+pub shareable extern service Signal {
+    fn stopping() -> u32 = "blood_toolbox_stopping"
+}
+
+/// What to choose on the frozen screen.
+@derive(Copy, Eq, Show)
+pub enum Choice { AreaOrWindow, Pixel, Window }
+
+/// The windows it draws itself. Sizes inside them are in units of 1/96 inch.
+@derive(Copy, Eq, Show)
+pub enum Surface { Panel, Notice, Bar, Library, Viewer }
+
+@derive(Copy, Eq, Show)
+pub enum Folder { Videos, Documents, Pictures }
+
+/// How to open a file.
+@derive(Copy, Eq, Show)
+pub enum Opening { AsUsual, InItsFolder, AsText }
+
+/// What can be typed into a question.
+@derive(Copy, Eq, Show)
+pub enum Kind { Line, Lines, Secret }
+
+@derive(Eq, Show)
+pub struct Field { pub label: str, pub kind: Kind, pub text: str }
+
+/// How large a video's file may get.
+@derive(Copy, Eq, Show)
+pub enum Quality { Small, Normal, Best }
+
+/// Where the webcam's picture stands in a video.
+@derive(Copy, Eq, Show)
+pub enum Corner { BottomRight, BottomLeft, TopRight, TopLeft }
+
+/// What there can be several of.
+@derive(Copy, Eq, Show)
+pub enum Listing { Microphones, Programs, Webcams }
+
+/// A microphone, a program or a webcam. Without an id it's the one Windows uses, or every program.
+@derive(Eq, Show)
+pub struct Device { pub id: str, pub name: str }
+
+/// What a recording listens to and looks at.
+@derive(Eq, Show)
+pub struct Devices { pub microphone: Device, pub program: Device, pub webcam: Device }
+
+fn Devices.get(d: Devices, what: Listing) -> Device {
+    match what { .Microphones => d.microphone.clone(), .Programs => d.program.clone(), .Webcams => d.webcam.clone() }
+}
+
+/// How to record.
+@derive(Copy, Eq, Show)
+pub struct Video {
+    /// What the speakers play.
+    pub sound: bool
+    pub microphone: bool
+    /// Whether the mouse pointer shows.
+    pub pointer: bool
+    /// 60 pictures a second, and not 30.
+    pub smooth: bool
+    pub quality: Quality
+    /// The webcam is only ever opened by a recording, and only if this is on.
+    pub webcam: bool
+    pub corner: Corner
+}
+
+@derive(Copy, Eq, Show)
+pub enum Align { Left, Center, Right }
+
+pub service Desk {
+    fn start() fails { Problem }
+    fn stop()
+    /// Claims a shortcut. `modifiers`: 1 Alt, 2 Ctrl, 4 Shift, 8 Windows.
+    fn hotkey(id: i32, modifiers: u32, key: u32) fails { Problem }
+    /// Gives a shortcut back, if it was claimed.
+    fn release(id: i32)
+    /// Waits for something to happen, forever if `timeout_ms` is negative, and one frame if it's 0.
+    fn next(timeout_ms: i32) -> (Surface, Event)
+    /// The free part of the monitor with the pointer, and its scale in percent.
+    fn work_area() -> (screen.Rect, i32) fails { Problem }
+    fn begin(surface: Surface, width: i32, height: i32, scale: i32)
+    /// How solid what is drawn from now on is, from 0 to 1. `begin` sets it back to 1.
+    fn ink(amount: f32)
+    /// Fills a shape from `top` to `bottom`, and outlines it. Colors are 0xAARRGGBB.
+    fn path(steps: [f32], top: u32, bottom: u32, stroke: u32, thickness: f32)
+    fn text(text: str, x: f32, y: f32, width: f32, height: f32, size: f32, bold: bool, align: Align, color: u32)
+    fn image(picture: screen.Picture, x: f32, y: f32, w: f32, h: f32, radius: f32)
+    /// Shows what was drawn since `begin`.
+    fn show(surface: Surface, x: i32, y: i32, opacity: u32)
+    fn hide(surface: Surface)
+    /// Freezes the screen and lets the user choose. Returns the picture and where it was. `.Cancelled` if they press Escape.
+    fn snip(choice: Choice) -> (screen.Picture, screen.Rect) fails { Problem }
+    /// The same for a recording. There are buttons for the whole monitor, the sounds, and the webcam if it's on, so `video` may change.
+    fn choose(video: Video) -> (screen.Picture, screen.Rect, Video) fails { Problem }
+    /// Draws only inside this box from now on. A width of 0 ends that.
+    fn clip(area: Box)
+    /// Lets the user move a window with the button that is down now. Returns where it ended up.
+    fn drag(surface: Surface) -> screen.Rect fails { Problem }
+    fn minimize(surface: Surface)
+    fn front(surface: Surface)
+    /// Draws on a picture from now on, until `end_picture` returns it.
+    fn begin_picture(width: u32, height: u32) fails { Problem }
+    fn end_picture(width: u32, height: u32) -> screen.Picture fails { Problem }
+    /// Records an area of one monitor to an MP4 file. `.Recorded` tells when it runs and when it's done.
+    fn record(area: screen.Rect, path: str, video: Video, devices: Devices) fails { Problem }
+    /// The ones there are now. This doesn't turn any of them on.
+    fn devices(which: Listing) -> Vec<Device>
+    fn record_stop()
+    /// A red line around an area.
+    fn outline(area: Option<screen.Rect>)
+    /// Keeps a picture on top of all windows, with its corner here.
+    fn pin(picture: screen.Picture, x: i32, y: i32) fails { Problem }
+    /// Asks the user, and waits. Returns what they typed, or `.Cancelled`.
+    fn ask(surface: Surface, title: str, yes: str, fields: [Field]) -> Vec<str> fails { Problem }
+    /// Writes a picture in the background. `.Saved` tells how it went.
+    fn save(picture: screen.Picture, path: str) fails { Problem }
+    /// The place the user chooses for a file, or `.Cancelled`.
+    fn save_as(surface: Surface, video: bool, name: str) -> str fails { Problem }
+    fn folder(which: Folder) -> str fails { Problem }
+    /// The folder the user chooses, starting in this one, or `.Cancelled`.
+    fn pick_folder(surface: Surface, from: str) -> str fails { Problem }
+    fn open(path: str, how: Opening) fails { Problem }
+    /// Puts a file in the recycle bin.
+    fn recycle(path: str) fails { Problem }
+    /// Copies a file, to paste it in a folder or a message.
+    fn copy_file(path: str) fails { Problem }
+    /// Starts the toolbox a second time to do one thing, with `given` to read. There is a slot for one
+    /// that works on the screen, one for text shortcuts, and one that names pictures. `.Ended` tells when it's done.
+    fn child(slot: u32, mode: str, given: str) fails { Problem }
+    /// Its exit code and what it said.
+    fn child_result(slot: u32) -> (u32, str) fails { Problem }
+    /// Asks it to stop.
+    fn child_stop(slot: u32)
+    /// Ends it at once.
+    fn child_end(slot: u32)
+    fn autostart() -> bool
+    fn set_autostart(on: bool) fails { Problem }
+}
+
+priv const NOWHERE: RawArea = RawArea { x: 0, y: 0, width: 0, height: 0 }
+
+priv fn check(status: i32) fails { Problem } {
+    match status {
+        0 => {}
+        -4 => fail .Running
+        -5 => fail .Taken
+        -6 => fail .Cancelled
+        code => fail .Failed { code }
+    }
+}
+
+priv fn number(surface: Surface) -> u32 { match surface { .Panel => 0, .Notice => 1, .Bar => 2, .Library => 3, .Viewer => 4 } }
+
+/// Between the parts of a question and its answer.
+priv const PART: str = "\u{1F}"
+
+/// The text a C function left in a buffer.
+priv fn text_of(status: i32, bytes: [u8], used: u64) -> str fails { Problem } {
+    check(status)?
+    std.text.from_utf8_lossy(bytes[..used])
+}
+
+priv fn chosen_picture(raw: RawArea) -> (screen.Picture, screen.Rect) needs { Native } fails { Problem } {
+    let pixels = Vec.filled<u8>(raw.width.to_u64() * raw.height.to_u64() * 4, 0)
+    check(Native.snip_pixels(mut pixels))?
+    let picture = screen.Picture.from_pixels(raw.width.to_u32(), raw.height.to_u32(), pixels) catch { _ => fail .Failed { code: -2 } }
+    (picture, screen.Rect { x: raw.x, y: raw.y, width: raw.width, height: raw.height })
+}
+
+/// The parts with a button while choosing what to record.
+fn Video.parts(v: Video) -> u32 { (if v.sound { 1u32 } else { 0u32 }) | (if v.microphone { 4u32 } else { 0u32 }) | (if v.webcam { 128u32 } else { 0u32 }) }
+
+/// As the C function wants it.
+fn Video.flags(v: Video) -> u32 {
+    let size: u32 = match v.quality { .Small => 32, .Normal => 0, .Best => 64 }
+    let corner: u32 = match v.corner { .BottomRight => 0, .BottomLeft => 256, .TopRight => 512, .TopLeft => 768 }
+    v.parts() | (if v.pointer { 0u32 } else { 8u32 }) | (if v.smooth { 0u32 } else { 16u32 }) | size | (if v.webcam { corner } else { 0u32 })
+}
+
+pub layer Desk.Live: Desk needs { Native } {
+    fn start() fails { Problem } { check(Native.start())? }
+    fn stop() { Native.stop() }
+    fn hotkey(id: i32, modifiers: u32, key: u32) fails { Problem } { check(Native.hotkey(id, modifiers, key))? }
+    fn release(id: i32) { Native.release(id) }
+    fn ink(amount: f32) { let _ = Native.ink(amount) }
+    fn next(timeout_ms: i32) -> (Surface, Event) {
+        let raw = RawEvent { kind: 0, surface: 0, x: 0, y: 0 }
+        let _ = Native.next(timeout_ms, mut raw)
+        let surface: Surface = match raw.surface { 1 => .Notice, 2 => .Bar, 3 => .Library, 4 => .Viewer, _ => .Panel }
+        let event: Event = match raw.kind {
+            1 => .Hotkey { id: raw.x },
+            2 => .Open,
+            3 => .Move { x: raw.x, y: raw.y },
+            4 => .Down { x: raw.x, y: raw.y },
+            5 => .Up { x: raw.x, y: raw.y },
+            6 => .Leave,
+            7 => .Key { code: raw.x, modifiers: raw.y.to_u32() },
+            8 => .Blur,
+            9 => .Wheel { by: raw.y },
+            10 => .Quit,
+            11 => .Recorded { started: raw.x == 1, well: raw.y >= 0, missing: if raw.x == 1 && raw.y > 0 { raw.y.to_u32() } else { 0 } },
+            12 => .Saved { well: raw.y == 0 },
+            13 => .Ended { slot: raw.x.to_u32() },
+            _ => .Nothing,
+        }
+        (surface, event)
+    }
+    fn work_area() -> (screen.Rect, i32) fails { Problem } {
+        let raw = NOWHERE
+        let scale: i32 = 100
+        check(Native.work_area(mut raw, mut scale))?
+        (screen.Rect { x: raw.x, y: raw.y, width: raw.width, height: raw.height }, scale)
+    }
+    // A failed drawing only leaves something out, so these don't report it.
+    fn begin(surface: Surface, width: i32, height: i32, scale: i32) { let _ = Native.begin(number(surface), width, height, scale) }
+    fn path(steps: [f32], top: u32, bottom: u32, stroke: u32, thickness: f32) { let _ = Native.path(steps, top, bottom, stroke, thickness) }
+    fn text(text: str, x: f32, y: f32, width: f32, height: f32, size: f32, bold: bool, align: Align, color: u32) {
+        let side: u32 = match align { .Left => 0, .Center => 1, .Right => 2 }
+        let _ = Native.text(std.bytes.of_str(text), x, y, width, height, size, if bold { 1 } else { 0 }, side, color)
+    }
+    fn image(picture: screen.Picture, x: f32, y: f32, w: f32, h: f32, radius: f32) {
+        let _ = Native.image(picture.pixels(), picture.width, picture.height, x, y, w, h, radius)
+    }
+    fn show(surface: Surface, x: i32, y: i32, opacity: u32) {
+        let _ = Native.show(number(surface), x, y, opacity, if surface == .Notice || surface == .Bar { 0 } else { 1 })
+    }
+    fn hide(surface: Surface) { let _ = Native.hide(number(surface)) }
+    fn snip(choice: Choice) -> (screen.Picture, screen.Rect) fails { Problem } {
+        let raw = NOWHERE
+        let mode: u32 = match choice { .AreaOrWindow => 0, .Pixel => 1, .Window => 2 }
+        check(Native.snip(mode, mut raw))?
+        chosen_picture(raw)?
+    }
+    fn choose(video: Video) -> (screen.Picture, screen.Rect, Video) fails { Problem } {
+        let raw = NOWHERE
+        let parts: u32 = video.parts()
+        check(Native.choose(mut parts, mut raw))?
+        let (picture, area) = chosen_picture(raw)?
+        let changed = video
+        changed.sound = parts & 1 != 0
+        changed.microphone = parts & 4 != 0
+        changed.webcam = parts & 128 != 0
+        (picture, area, changed)
+    }
+    fn clip(area: Box) { let _ = Native.clip(area.x, area.y, area.w, area.h) }
+    fn drag(surface: Surface) -> screen.Rect fails { Problem } {
+        let raw = NOWHERE
+        check(Native.drag(number(surface), mut raw))?
+        screen.Rect { x: raw.x, y: raw.y, width: raw.width, height: raw.height }
+    }
+    fn minimize(surface: Surface) { Native.minimize(number(surface)) }
+    fn front(surface: Surface) { Native.front(number(surface)) }
+    fn begin_picture(width: u32, height: u32) fails { Problem } { check(Native.begin_picture(width, height))? }
+    fn end_picture(width: u32, height: u32) -> screen.Picture fails { Problem } {
+        let pixels = Vec.filled<u8>(width.to_u64() * height.to_u64() * 4, 0)
+        check(Native.end_picture(mut pixels))?
+        screen.Picture.from_pixels(width, height, pixels) catch { _ => fail .Failed { code: -2 } }
+    }
+    fn devices(which: Listing) -> Vec<Device> {
+        let bytes = Vec.filled<u8>(1 << 15, 0)
+        let used: u64 = 0
+        let status = Native.sources(match which { .Microphones => 0, .Programs => 1, .Webcams => 2 }, mut bytes, mut used)
+        let words = std.text.split(text_of(status, bytes, used) catch { _ => "" }, PART)
+        let out: Vec<Device> = []
+        for i in 0..words.len() / 2 { out.push(Device { id: words[i * 2].clone(), name: words[i * 2 + 1].clone() }) }
+        out
+    }
+    fn record(area: screen.Rect, path: str, video: Video, devices: Devices) fails { Problem } {
+        let sources = "${devices.microphone.id}$PART${devices.program.id}$PART${devices.webcam.id}$PART"
+        check(Native.record(RawArea { x: area.x, y: area.y, width: area.width, height: area.height }, std.bytes.of_str(path), video.flags(), std.bytes.of_str(sources)))?
+    }
+    fn record_stop() { Native.record_stop() }
+    fn outline(area: Option<screen.Rect>) {
+        let at = area ?? screen.Rect { x: 0, y: 0, width: 0, height: 0 }
+        let _ = Native.outline(at.x, at.y, at.width, at.height)
+    }
+    fn pin(picture: screen.Picture, x: i32, y: i32) fails { Problem } { check(Native.pin(picture.pixels(), picture.width, picture.height, x, y))? }
+    fn ask(surface: Surface, title: str, yes: str, fields: [Field]) -> Vec<str> fails { Problem } {
+        let question = "$title$PART$yes$PART"
+        for field in fields {
+            let kind = match field.kind { .Line => "t", .Lines => "m", .Secret => "p" }
+            // The text box wants both.
+            let text = std.text.replace(field.text, "\n", "\r\n")
+            question = "$question${field.label}$PART$kind$PART$text$PART"
+        }
+        let bytes = Vec.filled<u8>(65536, 0)
+        let used: u64 = 0
+        let status = Native.ask(number(surface), std.bytes.of_str(question), mut bytes, mut used)
+        let parts = std.text.split(std.text.replace(text_of(status, bytes, used)?, "\r\n", "\n"), PART)
+        parts.truncate(fields.len())
+        parts
+    }
+    fn save(picture: screen.Picture, path: str) fails { Problem } {
+        check(Native.save(picture.pixels(), picture.width, picture.height, std.bytes.of_str(path)))?
+    }
+    fn save_as(surface: Surface, video: bool, name: str) -> str fails { Problem } {
+        let bytes = Vec.filled<u8>(4096, 0)
+        let used: u64 = 0
+        let status = Native.save_as(number(surface), if video { 1 } else { 0 }, std.bytes.of_str(name), mut bytes, mut used)
+        text_of(status, bytes, used)?
+    }
+    fn folder(which: Folder) -> str fails { Problem } {
+        let bytes = Vec.filled<u8>(4096, 0)
+        let used: u64 = 0
+        let status = Native.folder(match which { .Videos => 0, .Documents => 1, .Pictures => 2 }, mut bytes, mut used)
+        text_of(status, bytes, used)?
+    }
+    fn pick_folder(surface: Surface, from: str) -> str fails { Problem } {
+        let bytes = Vec.filled<u8>(4096, 0)
+        let used: u64 = 0
+        let status = Native.pick_folder(number(surface), std.bytes.of_str(from), mut bytes, mut used)
+        text_of(status, bytes, used)?
+    }
+    fn open(path: str, how: Opening) fails { Problem } {
+        check(Native.open(std.bytes.of_str(path), match how { .AsUsual => 0, .InItsFolder => 1, .AsText => 2 }))?
+    }
+    fn recycle(path: str) fails { Problem } { check(Native.recycle(std.bytes.of_str(path)))? }
+    fn copy_file(path: str) fails { Problem } { check(Native.copy_file(std.bytes.of_str(path)))? }
+    fn child(slot: u32, mode: str, given: str) fails { Problem } { check(Native.child(slot, std.bytes.of_str(mode), std.bytes.of_str(given)))? }
+    fn child_result(slot: u32) -> (u32, str) fails { Problem } {
+        let bytes = Vec.filled<u8>(1 << 18, 0)
+        let used: u64 = 0
+        let code: u32 = 1
+        let status = Native.child_result(slot, mut code, mut bytes, mut used)
+        (code, text_of(status, bytes, used)?)
+    }
+    fn child_stop(slot: u32) { Native.child_stop(slot) }
+    fn child_end(slot: u32) { Native.child_end(slot) }
+    fn autostart() -> bool {
+        let on: u32 = 0
+        let _ = Native.autostart(mut on)
+        on != 0
+    }
+    fn set_autostart(on: bool) fails { Problem } { check(Native.set_autostart(if on { 1 } else { 0 }))? }
+}

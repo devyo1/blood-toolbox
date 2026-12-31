@@ -1,0 +1,526 @@
+/// The library, the viewer, recordings, macros and text shortcuts.
+namespace toolbox
+
+/// Clicks the middle of this place in a window.
+priv fn tap(mut app: App, surface: Surface, area: Box)
+    needs { Desk, FakeDesk, input.Clipboard, screen.Screen, screen.Reader, screen.Clipboard, std.sys.Clock, std.sys.Fs } {
+    let x = (area.x + area.w / 2.0).to_i32()
+    let y = (area.y + area.h / 2.0).to_i32()
+    for event in [Event.Move { x, y }, Event.Down { x, y }, Event.Up { x, y }] { FakeDesk.queue_on(surface, event); assert app.turn() }
+}
+
+priv fn tap_library(mut app: App, act: LibraryAct)
+    needs { Desk, FakeDesk, input.Clipboard, screen.Screen, screen.Reader, screen.Clipboard, std.sys.Clock, std.sys.Fs } {
+    let place: Option<Box> = .None
+    for (other, area) in app.library.places() { if other == act { place = .Some(area) } }
+    if place is .Some(area) { tap(mut app, .Library, area) } else { assert false }
+}
+
+priv fn tap_notice(mut app: App, act: NoticeAct)
+    needs { Desk, FakeDesk, input.Clipboard, screen.Screen, screen.Reader, screen.Clipboard, std.sys.Clock, std.sys.Fs } {
+    let place: Option<Box> = .None
+    if app.notice is .Some(notice) { for (other, area) in notice.places() { if other == act { place = .Some(area) } } }
+    if place is .Some(area) { tap(mut app, .Notice, area) } else { assert false }
+}
+
+priv fn tap_viewer(mut app: App, act: ViewAct)
+    needs { Desk, FakeDesk, input.Clipboard, screen.Screen, screen.Reader, screen.Clipboard, std.sys.Clock, std.sys.Fs } {
+    let place: Option<Box> = .None
+    for (other, area) in app.viewers[0].places() { if other == act { place = .Some(area) } }
+    if place is .Some(area) { tap(mut app, .Viewer, area) } else { assert false }
+}
+
+priv fn plain(width: u32, height: u32) -> screen.Picture fails { screen.Error } {
+    screen.Picture.from_pixels(width, height, Vec.filled<u8>(width.to_u64() * height.to_u64() * 4, 255))?
+}
+
+test "a snip's notice can expand, save and pin it, and waits for the pointer" {
+    provide { Fakes } {
+        let app = new_app()
+        let picture = plain(300, 200)?
+        FakeDesk.set_picture(.Some(picture.clone()))
+        app.run_tool(.Snip)
+        FakeDesk.queue_on(.Notice, .Move { x: 100, y: 100 })
+        settle(mut app, 9000)
+        assert title(app) == "Copied to clipboard"
+        FakeDesk.queue_on(.Notice, .Leave)
+        settle(mut app, 1000)
+        assert title(app) != ""
+        settle(mut app, 1500)
+        assert title(app) == "" && app.patience() == -1
+        app.run_tool(.Snip)
+        if app.notice is .Some(notice) {
+            for (_, a) in notice.places() { assert a.x >= MARGIN && a.x + a.w <= MARGIN + 300.0 && a.y >= MARGIN + 12.0 && a.y + a.h <= MARGIN + 106.0 }
+        }
+        tap_notice(mut app, .Expand)
+        assert app.viewers.len() == 1 && app.viewers[0].picture == picture && title(app) == ""
+        app.run_tool(.Snip)
+        tap_notice(mut app, .Save) // cancelled
+        assert title(app) == ""
+        std.sys.Fs.make_dir_all("C:/Pictures")?
+        FakeDesk.set_save_to(.Some("C:/Pictures/a b.png"))
+        app.run_tool(.Snip)
+        tap_notice(mut app, .Save)
+        assert title(app) == "Saved" && screen.Picture.decode(std.sys.Fs.read("C:/Pictures/a b.png")?)? == picture
+        app.run_tool(.Snip)
+        let _ = FakeDesk.take_log()
+        tap_notice(mut app, .Pin)
+        // Where it was taken.
+        assert FakeDesk.take_log().contains("pin 40 50")
+    }
+}
+
+test "snips are kept, the oldest make room, and the library shows them" {
+    provide { Fakes } {
+        let app = new_app()
+        FakeDesk.set_picture(.Some(plain(300, 200)?))
+        for _ in 0..KEPT + 3 { app.run_tool(.Snip); std.sys.Clock.Test.advance(std.time.millis(1100)) }
+        app.run_tool(.Snip) // more in one second
+        app.run_tool(.Snip)
+        app.make_room()
+        assert recent_names(app.recent()).len() == KEPT
+        app.open_library(.Recent)
+        assert app.library.shots.len() == KEPT && app.library.shots[0].thumb.is_some() && app.library.shots[0].label.starts_with("Today ")
+        assert app.library.shots[0].name.ends_with("(2)")
+        tap_library(mut app, .Item { at: 0, act: .Copy })
+        assert screen.FakeControl.copied() == .Some(plain(300, 200)?) && app.library.hint == "Copied"
+        tap_library(mut app, .Item { at: 1, act: .Delete })
+        assert app.library.shots.len() == KEPT - 1
+        tap_library(mut app, .Item { at: 0, act: .Open })
+        assert app.viewers.len() == 1
+        // Scrolling stops at the end, and hidden cards can't be clicked.
+        for _ in 0..60 { FakeDesk.queue_on(.Library, .Wheel { by: -120 }); assert app.turn() }
+        settle(mut app, 1500)
+        assert app.library.scroll == app.library.most() && app.library.scroll > 100.0
+        for area in reachable(app.library.places()) { assert area.h >= 0.0 }
+        assert reachable(app.library.places())[4].h == 0.0
+        assert !app.moving()
+        FakeDesk.queue_on(.Library, .Key { code: 27, modifiers: 0 })
+        assert app.turn()
+        assert !app.library.open && app.library.shots.is_empty()
+    }
+}
+
+test "drawing on a picture, undoing it, and keeping it" {
+    provide { Fakes } {
+        let app = new_app()
+        FakeDesk.set_picture(.Some(plain(300, 200)?))
+        app.run_tool(.Mark)
+        assert app.viewers[0].pencil == .Some(.Arrow)
+        let view = app.viewers[0].view()
+        let x = (view.x + view.w / 2.0).to_i32()
+        let y = (view.y + view.h / 2.0).to_i32()
+        for event in [Event.Down { x, y }, .Move { x: x + 20, y: y + 10 }, .Up { x: x + 30, y: y + 15 }] { FakeDesk.queue_on(.Viewer, event); assert app.turn() }
+        assert app.viewers[0].marks.len() == 1 && app.viewers[0].unsaved
+        // A click alone draws nothing.
+        for event in [Event.Down { x, y }, .Up { x, y }] { FakeDesk.queue_on(.Viewer, event); assert app.turn() }
+        assert app.viewers[0].marks.len() == 1
+        // The drawing is in the picture's own pixels. The screen's scale is 150%.
+        let (ax, ay) = app.viewers[0].marks[0].points[0]
+        let (bx, _) = app.viewers[0].marks[0].points[1]
+        assert ax > 148.0 && ax < 152.0 && ay > 98.0 && ay < 102.0 && bx - ax > 44.0 && bx - ax < 46.0
+        tap_viewer(mut app, .Copy)
+        if screen.FakeControl.copied() is .Some(copied) { assert copied.width == 300 && copied.color_at(0, 0) == .Some(screen.Color { red: 255, green: 0, blue: 0 }) } else { assert false }
+        assert !app.viewers[0].unsaved
+        FakeDesk.queue_on(.Viewer, .Key { code: 90, modifiers: 2 })
+        assert app.turn()
+        assert app.viewers[0].marks.is_empty()
+        // Marks nobody copied are kept when the window closes.
+        for event in [Event.Down { x, y }, .Up { x: x + 30, y: y + 15 }] { FakeDesk.queue_on(.Viewer, event); assert app.turn() }
+        let before = recent_names(app.recent()).len()
+        FakeDesk.queue_on(.Viewer, .Key { code: 27, modifiers: 0 })
+        assert app.turn()
+        assert app.viewers.is_empty() && recent_names(app.recent()).len() == before + 1
+    }
+}
+
+test "zooming keeps the place under the pointer, and stays on the picture" {
+    provide { Fakes } {
+        let v = Viewer.new(plain(3000, 1000)?, Spot { area: screen.Rect { x: 0, y: 0, width: 1920, height: 1040 }, scale: 100 }, .None, 0)
+        assert v.fit < 1.0 && v.w <= 1920.0 && v.h <= 1040.0
+        let (px, py) = v.point(800, 300)
+        for _ in 0..5 { v.zoom_by(1.2, 800, 300) }
+        let (qx, _) = v.point(800, 300)
+        assert px - qx < 2.0 && qx - px < 2.0 && v.zoom > v.fit && py > 0.0
+        for _ in 0..40 { v.zoom_by(0.8, 100, 100) }
+        assert v.zoom == v.fit
+        let (mx, _) = v.middle
+        assert mx == 1500.0
+        for place in v.places() { let (_, a) = place; assert a.x >= MARGIN && a.x + a.w <= MARGIN + v.w }
+    }
+}
+
+test "a recording starts, stops and is offered" {
+    provide { Fakes } {
+        let app = new_app()
+        FakeDesk.set_picture(.Some(plain(50, 40)?))
+        FakeDesk.set_picture(.Some(plain(30, 20)?))
+        app.run_tool(.Record)
+        // Too small.
+        assert title(app) == "That didn't work" && app.take.is_none()
+        FakeDesk.set_picture(.Some(plain(50, 40)?))
+        app.panel.settings.video.sound = true
+        app.run_tool(.Record)
+        // The sounds can be changed while choosing.
+        let started = FakeDesk.take_log()
+        assert started.find_index { l => l.starts_with("record 50 40 5 C:/Videos/Blood Toolbox/") }.is_some()
+        assert load_settings(app.path).video.microphone
+        assert recording_words(app.panel.settings.video, "", 0) == "Sound and microphone" && recording_words(app.panel.settings.video, "", 4) == "No microphone found"
+        assert started.contains("with <> <> <>")
+        let filmed = app.panel.settings.video
+        filmed.webcam = true
+        assert recording_words(filmed, "", 0) == "Webcam, sound and mic" && recording_words(filmed, "", 8) == "No webcam found"
+        assert recording_words(filmed, "Chrome", 32) == "Waiting for Chrome" && recording_words(filmed, "", 64) == "Using another mic"
+        app.panel.settings.video.microphone = false
+        app.take = .Some(Take { path: "C:/Videos/Blood Toolbox/a.mp4", thumb: .Some(plain(50, 40)?), stopping: false })
+        app.show_bar("Starting…", false)
+        FakeDesk.queue(.Recorded { started: true, well: true, missing: 0 })
+        assert app.turn()
+        assert app.bar.words == "Recording with sound" && app.patience() <= 1001
+        let _ = FakeDesk.take_log()
+        tap(mut app, .Bar, STOP_BUTTON)
+        app.run_tool(.Record) // the shortcut as well, but it asks once
+        assert FakeDesk.take_log().find_index { l => l == "record stop" }.is_some()
+        assert !FakeDesk.take_log().contains("record stop")
+        FakeDesk.queue(.Recorded { started: false, well: true, missing: 0 })
+        assert app.turn()
+        let log = FakeDesk.take_log()
+        assert log.contains("no outline") && log.contains("hide Bar") && log.contains("copy file") && title(app) == "Recording saved"
+        tap_notice(mut app, .Play)
+        assert FakeDesk.take_log().contains("open C:/Videos/Blood Toolbox/a.mp4")
+        app.open_library(.Recent)
+        assert app.library.shots.len() == 1 && app.library.shots[0].video == .Some("C:/Videos/Blood Toolbox/a.mp4") && app.library.shots[0].thumb.is_some()
+    }
+}
+
+test "recordings fit one monitor and have even sizes" {
+    provide { Fakes } {
+        let area = one_monitor(screen.Rect { x: 1801, y: 11, width: 201, height: 101 })
+        assert area.x + area.width <= 1920 && area.width % 2 == 0 && area.height == 100
+    }
+}
+
+test "macros run in a second copy, with values and a shortcut" {
+    provide { Fakes } {
+        let app = new_app()
+        let folder = app.macros()
+        std.sys.Fs.make_dir_all(folder.clone())?
+        std.sys.Fs.write("$folder/Login.macro", std.bytes.of_str("use \"Notes\"\ntype \"{user}\"\ntype \"{Password}\"\n"))?
+        std.sys.Fs.write("$folder/Broken.macro", std.bytes.of_str("use \"Notes\"\nclack \"x\"\n"))?
+        app.open_library(.Macros)
+        assert [m.name.clone() for m in app.library.macros] == ["Broken", "Login"]
+        assert !app.library.macros[0].well && app.library.macros[0].detail.starts_with("Line 2: ") && app.library.macros[1].detail == "3 steps"
+        tap_library(mut app, .Item { at: 1, act: .Bind })
+        FakeDesk.queue_on(.Library, .Key { code: 66, modifiers: 3 })
+        assert app.turn()
+        assert app.library.hint == "Open toolbox has that one"
+        FakeDesk.queue_on(.Library, .Key { code: 76, modifiers: 3 })
+        assert app.turn()
+        assert app.library.binding == .None && load_settings(app.path).macro_shortcut("Login").name() == "Ctrl+Alt+L"
+        // Cancelling the question runs nothing.
+        let _ = FakeDesk.take_log()
+        FakeDesk.answer(.None)
+        FakeDesk.queue(.Hotkey { id: 101 })
+        assert app.turn()
+        assert app.job.is_none()
+        FakeDesk.answer(.Some(["ada", "s3cret"]))
+        FakeDesk.queue(.Hotkey { id: 101 })
+        assert app.turn()
+        assert app.job.is_some() && !app.library.open && app.bar.words == "Login"
+        assert FakeDesk.take_log().find_index { l => l.starts_with("child run C:/Pictures/Blood Toolbox\u{1F}C:/data/Blood Toolbox/recent\u{1F}on\u{1E}user\u{1F}ada\u{1F}Password\u{1F}s3cret\u{1F}\u{1E}use") }.is_some()
+        app.run_macro("Login")
+        assert title(app) == "That didn't work"
+        FakeDesk.set_result(1, "line 2: it broke")
+        FakeDesk.queue(.Ended { slot: 0 })
+        assert app.turn()
+        assert app.job.is_none() && !app.bar.open
+        if app.notice is .Some(notice) { assert notice.detail == "line 2: it broke" } else { assert false }
+        app.open_library(.Macros)
+        tap_library(mut app, .Item { at: 1, act: .Delete })
+        assert app.library.macros.len() == 1 && app.panel.settings.macros.is_empty()
+    }
+}
+
+test "a stuck macro ends when Stop is pressed twice" {
+    provide { Fakes } {
+        let app = new_app()
+        app.start_job("run", "", "Slow", false)
+        tap(mut app, .Bar, STOP_BUTTON)
+        assert FakeDesk.take_log().contains("child stop") && app.job.is_some()
+        tap(mut app, .Bar, STOP_BUTTON)
+        assert FakeDesk.take_log().contains("child end 0") && app.job.is_none() && !app.bar.open
+    }
+}
+
+test "a recorded macro gets a free name" {
+    provide { Fakes } {
+        let app = new_app()
+        for answers in [["bad/name?"], [""], ["badname"], ["Other"]] { FakeDesk.answer(.Some(answers.to_vec())) }
+        for _ in 0..2 {
+            app.learn()
+            FakeDesk.set_result(0, "use \"Notes\"\npress enter\n")
+            FakeDesk.queue(.Ended { slot: 0 })
+            assert app.turn()
+        }
+        assert [m.name.clone() for m in app.library.macros] == ["Other", "badname"]
+        app.learn()
+        FakeDesk.set_result(0, "\n")
+        FakeDesk.queue(.Ended { slot: 0 })
+        assert app.turn()
+        assert title(app) == "Nothing recorded"
+    }
+}
+
+test "text shortcuts are checked, kept and handed on" {
+    provide { Fakes } {
+        let app = new_app()
+        app.open_library(.Phrases)
+        for answers in [["x", "y"], ["a b", "y"], [":sig", ""], [":sig", "Kind regards,\nAda \\ n"]] { FakeDesk.answer(.Some(answers.to_vec())) }
+        tap_library(mut app, .NewPhrase)
+        let want: Vec<Phrase> = [Phrase { trigger: ":sig", text: "Kind regards,\nAda \\ n" }]
+        assert app.library.phrases == want && load_phrases(app.phrases_path()) == want
+        assert FakeDesk.take_log().contains("child phrases ${phrases_text(want)}")
+        FakeDesk.answer(.Some([":sig", "again"]))
+        tap_library(mut app, .NewPhrase)
+        assert app.library.phrases.len() == 1
+        FakeDesk.answer(.Some([":sig", "Bye"]))
+        tap_library(mut app, .Item { at: 0, act: .Edit })
+        assert app.library.phrases[0].text == "Bye"
+        tap_library(mut app, .Item { at: 0, act: .Delete })
+        assert app.library.phrases.is_empty() && load_phrases(app.phrases_path()).is_empty()
+    }
+}
+
+test "what a person does becomes a macro" {
+    provide { Fakes } {
+        let area = screen.Rect { x: 0, y: 0, width: 400, height: 300 }
+        let other = screen.Rect { x: 500, y: 0, width: 300, height: 90 }
+        screen.FakeControl.set_windows([
+            screen.Window { id: 7, title: "Notes", program: "notes.exe", area, minimized: false, protected: false, owner: 7 },
+            screen.Window { id: 9, title: "Blood Toolbox recording", program: "toolbox.exe", area: other, minimized: false, protected: false, owner: 9 },
+        ])
+        screen.FakeControl.write("Save", 20, 20)
+        screen.FakeControl.write("Name:", 20, 100)
+        let s = Scribe.new()
+        let time: u32 = 1000
+        for (x, y, pause) in [(25i32, 22i32, 0u32), (200i32, 104i32, 2000u32), (201i32, 104i32, 200u32), (600i32, 20i32, 900u32)] {
+            time += pause
+            assert s.feed(input.Event { action: .ButtonDown { button: .Left, at: input.Point { x, y } }, time_ms: time })
+        }
+        for c in std.bytes.of_str("Hi \"{x}\"!") { assert s.feed(input.Event { action: .KeyDown { key: .A, repeat: false }, character: .Some(c.to_u32()) }) }
+        assert s.feed(input.Event { action: .KeyDown { key: .Backspace, repeat: false } })
+        assert s.feed(input.Event { action: .KeyDown { key: .LeftControl, repeat: false } })
+        assert s.feed(input.Event { action: .KeyDown { key: .S, repeat: false } })
+        assert s.feed(input.Event { action: .KeyUp { key: .LeftControl } })
+        assert s.feed(input.Event { action: .KeyDown { key: .Enter, repeat: false } })
+        for _ in 0..3 { assert s.feed(input.Event { action: .Scroll { dx: 0, dy: -120, at: input.Point { x: 30, y: 30 } } }) }
+        assert s.feed(input.Event { action: .KeyDown { key: .Q, repeat: false }, injected: true, character: .Some(113) })
+        assert s.feed(input.Event { action: .KeyDown { key: .LeftControl, repeat: false } }) && s.feed(input.Event { action: .KeyDown { key: .LeftAlt, repeat: false } })
+        assert !s.feed(input.Event { action: .KeyDown { key: .End, repeat: false } })
+        assert s.lines[0] == "use \"notes\"" && s.lines[1] == "click \"Save\""
+        assert s.lines[2].starts_with("double click ") && s.lines[2].ends_with(" right of \"Name:\"")
+        assert s.lines[3..] == ["type \"Hi \"\"{{x}}\"\"\"", "press ctrl+s enter", "scroll down 3"]
+        // And it's a macro that can be read again.
+        assert automate.Macro.parse(std.text.join(s.lines, "\n"))?.steps.len() == 6
+    }
+}
+
+priv fn line(text: str, x: i32, y: i32) -> screen.TextLine {
+    let area = screen.Rect { x, y, width: 60, height: 16 }
+    screen.TextLine { text: text.clone(), area, words: [screen.TextWord { text: text.clone(), area }] }
+}
+
+test "a click is described by the nearest text, counted if there are several" {
+    let lines: Vec<screen.TextLine> = [line("Edit", 10, 10), line("Edit", 10, 50), line("Name", 10, 100)]
+    assert describe(lines, screen.Point { x: 30, y: 55 }) == .Some("2nd \"Edit\"")
+    assert describe(lines, screen.Point { x: 120, y: 105 }) == .Some("50 right of \"Name\"")
+    assert describe(lines, screen.Point { x: 30, y: 140 }) == .Some("25 below \"Name\"")
+    assert describe(lines, screen.Point { x: 900, y: 900 }) == .None
+    assert ending(1) == "st" && ending(12) == "th" && ending(23) == "rd"
+}
+
+test "macros say which values they need" {
+    assert blanks(automate.Macro.parse("use \"{app}\"\ntype \"{a} {{b}} {c}{a}\"")?) == ["app", "a", "c"]
+}
+
+test "the second copy runs a macro and says what went wrong" {
+    provide { Fakes } {
+        let (code, words) = run_work(work_text(Shelf { pictures: "C:/P", recent: "", names: true }, [("x", "1")], "use \"Nothing here\""))
+        assert code == 1 && words.starts_with("line 1: no window matches")
+        let (ok, _) = run_work(work_text(Shelf { pictures: "C:/P", recent: "", names: true }, [], "wait 1 second"))
+        assert ok == 0
+    }
+}
+
+test "library buttons stay inside their items" {
+    provide { Fakes } {
+        let l = Library.new()
+        l.macros = [Saved { name: "a", detail: "", well: true }]
+        l.phrases = [Phrase { trigger: ":a", text: "b" }]
+        l.shots = [Shot { name: "a", video: .None, thumb: .None, label: "" }, Shot { name: "b", video: .Some("c"), thumb: .None, label: "" }]
+        for page in [Page.Recent, .Macros, .Phrases, .Guide] {
+            l.turn_to(page)
+            for (act, area) in l.places() {
+                // A long list goes on below the window.
+                assert area.x >= MARGIN && area.x + area.w <= MARGIN + LIBRARY_WIDTH && area.y >= MARGIN
+                assert area.y + area.h <= MARGIN + LIBRARY_HEIGHT || act is .Item { .. }
+                if act is .Item { at, .. } { let whole = l.item(at); assert area.x >= whole.x && area.x + area.w <= whole.x + whole.w && area.y + area.h <= whole.y + whole.h }
+            }
+        }
+    }
+}
+
+test "every command in the help works" {
+    provide { Fakes } {
+        let app = new_app()
+        app.open_library(.Macros)
+        tap_library(mut app, .Go { page: .Guide })
+        assert app.library.page == .Guide && app.library.most() > 100.0
+        let lines = guide()
+        for i in 0..lines.len() {
+            let (kind, text, _) = lines[i]
+            if kind != .Command { continue }
+            let _ = automate.Macro.parse("use \"Notepad\"\n$text")?
+            app.library.scroll = 0.0
+            app.library.goal = 0.0
+            let whole = app.library.item(i)
+            app.library.scroll = std.num.min(whole.y - LIST.y, app.library.most())
+            app.library.goal = app.library.scroll
+            tap_library(mut app, .Item { at: i, act: .Copy })
+            assert input.Clipboard.read()? == .Some(text.clone())
+        }
+        FakeDesk.queue_on(.Library, .Key { code: 27, modifiers: 0 })
+        assert app.turn()
+        assert app.library.open && app.library.page == .Macros
+    }
+}
+
+priv fn tall(text: str, y: i32, height: i32) -> screen.TextLine {
+    screen.TextLine { text: text.clone(), area: screen.Rect { x: 0, y, width: 100, height }, words: [] }
+}
+
+test "names say what a picture shows" {
+    let page = Source { program: "chrome.exe", title: "(3) Order confirmation - Shop - Google Chrome", whole: true }
+    assert page.name([tall("Menu", 0, 30)]) == "Chrome - Order confirmation - Shop"
+    let piece = Source { program: "chrome.exe", title: "Order confirmation - Google Chrome", whole: false }
+    let lines: Vec<screen.TextLine> = [tall("12:45  99%", 0, 60), tall("Your total: today", 20, 16), tall("Thanks, Ada!", 40, 28), tall("Another line", 80, 30)]
+    assert piece.name(lines) == "Chrome - Thanks, Ada!"
+    assert piece.name([]) == "Chrome - Order confirmation"
+    for (file, title, want) in [
+        ("msedge.exe", "News and 4 more pages - Personal - Microsoft\u{200B} Edge", "Edge - News"),
+        ("Code.exe", "● main.py - shop - Visual Studio Code", "VS Code - main.py - shop"),
+        ("notepad.exe", "*List.txt - Notepad", "Notepad - List.txt"),
+        ("Discord.exe", "#general | Friends - Discord", "Discord - #general - Friends"),
+        ("ApplicationFrameHost.exe", "Calculator", ""),
+        ("game.exe", "", "Game"),
+        ("", "", ""),
+    ] {
+        let source = Source { program: file.clone(), title: title.clone(), whole: true }
+        assert source.name([]) == want
+    }
+    // A file's name can't have these.
+    assert (Source { program: "a.exe", title: "x: y/z?", whole: true }).name([]) == "A - x y z"
+    assert shortened("one two three four five six seven eight nine ten eleven twelve").len() <= 48
+}
+
+test "every picture is saved with a name, where the user wants" {
+    provide { Fakes } {
+        let app = new_app()
+        let area = screen.Rect { x: 0, y: 0, width: 1920, height: 1080 }
+        screen.FakeControl.set_windows([screen.Window { id: 7, title: "Trip - Notes", program: "notes.exe", area, minimized: false, protected: false, owner: 7 }])
+        FakeDesk.set_picture(.Some(plain(300, 200)?))
+        app.run_tool(.Snip)
+        // Nothing is saved until the user wants it, but it has a name.
+        assert title(app) == "Copied to clipboard" && !std.sys.Fs.exists("C:/Pictures/Blood Toolbox")?
+        assert app.name_of(app.current) == "Notes - Trip" && app.unnamed.len() == 1
+        FakeDesk.set_save_to(.Some("D:/Shots"))
+        assert click(mut app, .PickFolder { video: false })
+        assert FakeDesk.take_log().contains("pick C:/Pictures/Blood Toolbox")
+        assert click(mut app, .Keep)
+        app.run_tool(.Snip)
+        app.run_tool(.Snip)
+        assert title(app) == "Copied and saved"
+        assert std.sys.Fs.exists("D:/Shots/Notes - Trip.png")? && std.sys.Fs.exists("D:/Shots/Notes - Trip (2).png")?
+        // One at a time gets its name from what it says.
+        assert app.unnamed.len() == 3
+        FakeDesk.set_result(0, "")
+        FakeDesk.queue(.Ended { slot: 2 })
+        assert app.turn()
+        FakeDesk.set_result(0, "Notes - Packing list")
+        FakeDesk.queue(.Ended { slot: 2 })
+        assert app.turn()
+        assert app.unnamed.len() == 1 && std.sys.Fs.exists("D:/Shots/Notes - Packing list.png")? && !std.sys.Fs.exists("D:/Shots/Notes - Trip.png")?
+        FakeDesk.queue(.Ended { slot: 2 })
+        assert app.turn()
+        assert std.sys.Fs.exists("D:/Shots/Notes - Packing list (2).png")? && app.unnamed.is_empty()
+        if app.notice is .Some(notice) { assert notice.detail == "Notes - Packing list" } else { assert false }
+        app.open_library(.Recent)
+        assert app.library.shots[0].label == "Notes - Packing list"
+        // Without names they go by the time.
+        assert click(mut app, .Names)
+        app.run_tool(.Snip)
+        assert app.unnamed.is_empty()
+        assert [e.name.clone() for e in std.sys.Fs.list("D:/Shots")? if e.name.starts_with("Picture ")].len() == 1
+    }
+}
+
+test "the second copy names a picture" {
+    provide { Fakes } {
+        screen.FakeControl.write("Hello there", 10, 10)
+        let picture = screen.Screen.capture(screen.Rect { x: 0, y: 0, width: 200, height: 60 }, false)?
+        std.sys.Fs.make_dir_all("C:/")?
+        std.sys.Fs.write("C:/a.png", picture.to_png()?)?
+        assert run_naming(std.text.join(["C:/a.png", "notes.exe", "Trip - Notes", ""], PART)) == (0, "Notes - Hello there")
+        assert run_naming("nonsense") == (1, "")
+    }
+}
+
+test "a macro keeps screenshots and posts to Discord" {
+    provide { Fakes } {
+        let area = screen.Rect { x: 0, y: 0, width: 400, height: 300 }
+        screen.FakeControl.set_windows([screen.Window { id: 7, title: "Trip - Notes", program: "notes.exe", area, minimized: false, protected: false, owner: 7 }])
+        input.FakeControl.set_windows([input.Window { id: 7, title: "Trip - Notes", program: "notes.exe", area: input.Rect { x: 0, y: 0, width: 400, height: 300 } }])
+        let link = "https://discord.com/api/webhooks/1/abc"
+        let shelf = Shelf { pictures: "D:/Shots", recent: "C:/data/recent", names: true }
+        let text = "use \"Notes\"\nscreenshot\nscreenshot as \"Order: {n}\"\nfull screenshot\ndiscord \"Done {n}\" with screenshot"
+        assert run_work(work_text(shelf, [("n", "7"), ("discord", link.clone())], text)) == (0, "")
+        for name in ["Notes - Trip", "Order 7", "Notes - Trip (2)"] { assert std.sys.Fs.exists("D:/Shots/$name.png")? }
+        assert load_shots("C:/data/recent", "").len() == 3
+        let (url, body) = automate.FakeWeb.posts()[0].clone()
+        assert url == link && std.text.from_utf8_lossy(body).contains("Done 7")
+        let plain = Shelf { pictures: "D:/Plain", recent: "", names: false }
+        assert run_work(work_text(plain, [], "full screenshot")) == (0, "")
+        assert [e.name.clone() for e in std.sys.Fs.list("D:/Plain")? if e.name.starts_with("Picture ")].len() == 1
+    }
+}
+
+test "the Discord link is asked once, checked, and kept" {
+    provide { Fakes } {
+        let app = new_app()
+        std.sys.Fs.make_dir_all("C:/Documents/Blood Toolbox/Macros")?
+        std.sys.Fs.write("C:/Documents/Blood Toolbox/Macros/Tell.macro", std.bytes.of_str("discord \"Hi {who}\""))?
+        let link = "https://discord.com/api/webhooks/1/abc"
+        // Cancelled: nothing runs.
+        app.run_macro("Tell")
+        assert app.job.is_none() && app.panel.settings.discord.is_empty()
+        FakeDesk.answer(.Some(["https://example.com/x"]))
+        FakeDesk.answer(.Some([" $link "]))
+        FakeDesk.answer(.Some(["Ada"]))
+        let _ = FakeDesk.take_log()
+        app.run_macro("Tell")
+        let log = FakeDesk.take_log()
+        assert log.contains("ask That isn't a Discord webhook link") && log.contains("ask Tell")
+        assert log.find_index { l => l.starts_with("child run ") && l.contains(link) && l.contains("Ada") }.is_some()
+        assert load_settings(app.path).discord == link
+        app.job = .None
+        FakeDesk.answer(.Some(["Bo"]))
+        app.run_macro("Tell")
+        assert !FakeDesk.take_log().contains("ask Where should macros post?") && app.job.is_some()
+        // Emptying it turns Discord off.
+        app.job = .None
+        app.open_library(.Macros)
+        FakeDesk.answer(.Some([""]))
+        tap_library(mut app, .Discord)
+        assert load_settings(app.path).discord.is_empty()
+    }
+}

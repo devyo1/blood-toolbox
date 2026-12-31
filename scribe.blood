@@ -1,0 +1,204 @@
+/// The macro recorder: writes down what a person does as the lines of a macro.
+namespace toolbox
+
+struct Scribe {
+    lines: Vec<str>
+    /// What was typed since the last line.
+    typed: str
+    /// How far the wheel turned since then. Positive is up, 120 for each notch.
+    turned: i32
+    /// The main window and program of the last `use`.
+    window: u64
+    program: str
+    /// Modifier keys that are down.
+    held: Vec<input.Key>
+    /// The last click, to notice double clicks.
+    clicked: Option<(u32, input.Point)>
+}
+
+fn Scribe.new() -> Scribe { Scribe { lines: [], typed: "", turned: 0, window: 0, program: "", held: [], clicked: .None } }
+
+/// Writes down one event. False when it's the shortcut that stops recording.
+fn Scribe.feed(mut s: Scribe, event: input.Event) -> bool needs { screen.Screen, screen.Reader } {
+    if event.injected { return true }
+    match event.action {
+        .KeyDown { key, .. } => {
+            let plain = key.either_side()
+            if plain == .Shift || plain == .Control || plain == .Alt || plain == .LeftMeta {
+                if !s.held.contains(plain) { s.held.push(plain) }
+                return true
+            }
+            if key == .CapsLock { return true }
+            if key == .End && s.held.contains(.Control) && s.held.contains(.Alt) { s.settle(); return false }
+            if event.character.is_some() {
+                if s.typed.is_empty() && !s.in_front() { return true }
+                s.settle_wheel()
+                s.typed.push(event.text())
+            } else if key == .Backspace && !s.typed.is_empty() && !s.held.contains(.Control) {
+                s.typed = s.typed[..s.typed.floor_char_boundary(s.typed.len() - 1)].clone()
+            } else { s.press(key) }
+        }
+        .KeyUp { key } => { let plain = key.either_side(); s.held.retain { k => k != plain } }
+        .ButtonDown { button, at } => {
+            if button == .Left || button == .Right { s.click(button, at, event.time_ms) }
+        }
+        .Scroll { dy, at, .. } => {
+            if s.over(at) { s.settle_typing(); s.turned += dy }
+        }
+        _ => {}
+    }
+    true
+}
+
+/// Writes what was collected.
+fn Scribe.settle(mut s: Scribe) { s.settle_typing(); s.settle_wheel() }
+
+fn Scribe.settle_typing(mut s: Scribe) {
+    if s.typed.is_empty() { return }
+    s.lines.push("type \"${std.text.replace(quoted(s.typed), "{", "{{").replace("}", "}}")}\"")
+    s.typed = ""
+}
+
+fn Scribe.settle_wheel(mut s: Scribe) {
+    let notches = s.turned / 120
+    s.turned = 0
+    if notches > 0 { s.lines.push("scroll up ${std.num.min(notches, 100)}") }
+    if notches < 0 { s.lines.push("scroll down ${std.num.min(-notches, 100)}") }
+}
+
+priv fn quoted(text: str) -> str { std.text.replace(text, "\"", "\"\"") }
+
+fn Scribe.press(mut s: Scribe, key: input.Key) needs { screen.Screen } {
+    let name = ""
+    for (held, word) in [(input.Key.Control, "ctrl"), (input.Key.Alt, "alt"), (input.Key.Shift, "shift"), (input.Key.LeftMeta, "win")] {
+        if s.held.contains(held) { name = "$name$word+" }
+    }
+    name = "$name${key.name()}"
+    let known: Option<input.Hotkey> = try input.Hotkey.parse(name)
+    if known.is_none() { return }
+    s.settle()
+    if !s.in_front() { return }
+    let last = if s.lines.is_empty() { "" } else { s.lines[s.lines.len() - 1].clone() }
+    if last.starts_with("press ") && last.len() < 60 { s.lines[s.lines.len() - 1] = "$last $name" } else { s.lines.push("press $name") }
+}
+
+/// Makes sure the lines are about the program in front. False if it's none a macro can use.
+fn Scribe.in_front(mut s: Scribe) -> bool needs { screen.Screen } {
+    let id = screen.Screen.active() catch { _ => return false }
+    let window = screen.Screen.window(id) catch { _ => return false }
+    if window is .Some(found) { s.turn_to(found) } else { false }
+}
+
+fn Scribe.over(mut s: Scribe, at: input.Point) -> bool needs { screen.Screen } {
+    let window = screen.Screen.window_at(screen.Point { x: at.x, y: at.y }) catch { _ => return false }
+    if window is .Some(found) { s.turn_to(found) } else { false }
+}
+
+fn Scribe.turn_to(mut s: Scribe, window: screen.Window) -> bool needs { screen.Screen } {
+    if window.title.starts_with("Blood Toolbox") { return false }
+    // Menus have no title. The taskbar and the desktop have none either, but they belong to no program in use.
+    if window.title.is_empty() { return s.window != 0 && window.program == s.program }
+    if window.owner == s.window { return true }
+    s.settle()
+    s.window = window.owner
+    s.program = window.program.clone()
+    s.lines.push("use \"${quoted(name_of(window)).replace("{", "{{").replace("}", "}}")}\"")
+    true
+}
+
+/// The program's name, or the window's title if the program has several windows.
+priv fn name_of(window: screen.Window) -> str needs { screen.Screen } {
+    let windows = screen.Screen.windows() catch { _ => return window.title.clone() }
+    for other in windows { if other.program == window.program && other.owner != window.owner { return window.title.clone() } }
+    if window.program.is_empty() { window.title.clone() } else if window.program.ends_with(".exe") { window.program[..window.program.len() - 4].clone() } else { window.program.clone() }
+}
+
+fn Scribe.click(mut s: Scribe, button: input.Button, at: input.Point, time: u32) needs { screen.Screen, screen.Reader } {
+    if !s.over(at) { return }
+    if s.clicked is .Some((before, place)) {
+        let near = at.x - place.x < 6 && place.x - at.x < 6 && at.y - place.y < 6 && place.y - at.y < 6
+        if button == .Left && near && time >= before && time - before < 500 && s.typed.is_empty() && !s.lines.is_empty() {
+            let last = s.lines[s.lines.len() - 1].clone()
+            if last.starts_with("click ") { s.lines[s.lines.len() - 1] = "double $last" }
+            s.clicked = .None
+            return
+        }
+    }
+    s.settle()
+    s.clicked = if button == .Left { .Some((time, at)) } else { .None }
+    let place = where_is(screen.Point { x: at.x, y: at.y })
+    let verb = if button == .Left { "click" } else { "right click" }
+    if place is .Some(words) { s.lines.push("$verb $words") } else { s.lines.push("# A click here couldn't be described: no text is near it") }
+}
+
+/// Describes a place by the text at or next to it, as a macro would look for it.
+priv fn where_is(at: screen.Point) -> Option<str> needs { screen.Screen, screen.Reader } {
+    let shot = try {
+        let front = screen.Screen.active()?
+        let window = screen.Screen.window(front)?
+        let area = if window is .Some(found) { found.area } else { return .None }
+        if !area.contains(at) { return .None }
+        screen.take(.Area { area }, screen.Options {})?
+    } catch { _ => return .None }
+    let lines = shot.read(screen.ReadOptions {}) catch { _ => return .None }
+    describe(lines, at)
+}
+
+/// How far from a text a click may be, in pixels.
+priv const REACH: i32 = 300
+
+priv fn describe(lines: [screen.TextLine], at: screen.Point) -> Option<str> {
+    let best: Option<(i32, str)> = .None
+    for line in lines {
+        if std.text.trim(line.text).is_empty() { continue }
+        let a = line.area
+        let right = a.x + a.width
+        let low = a.y + a.height
+        let level = at.y >= a.y - 8 && at.y < low + 8
+        let found: Option<(i32, str)> = if at.x >= a.x - 4 && at.x < right + 4 && at.y >= a.y - 6 && at.y < low + 6 {
+            .Some((0, on_line(lines, line, at)))
+        } else if level && at.x >= right {
+            .Some((at.x - right, "${at.x - right} right of ${named(lines, line.text, a)}"))
+        } else if level && at.x < a.x {
+            // To the left is where check boxes are.
+            .Some((a.x - at.x, "${a.x - at.x} left of ${named(lines, line.text, a)}"))
+        } else if at.y >= low && at.y - low < 90 && at.x >= a.x && at.x < right + 60 {
+            // The macro clicks below the middle of the text.
+            .Some((at.y - low + 40, "${at.y - low + 1} below ${named(lines, line.text, a)}"))
+        } else { .None }
+        if found is .Some((far, words)) {
+            let nearer = match best { .Some((before, _)) => far < before, .None => true }
+            if far <= REACH && nearer { best = .Some((far, words.clone())) }
+        }
+    }
+    if best is .Some((_, words)) { .Some(words.clone()) } else { .None }
+}
+
+/// The whole line if it's short, else the word that was clicked.
+priv fn on_line(lines: [screen.TextLine], line: screen.TextLine, at: screen.Point) -> str {
+    let middle = line.area.center()
+    // A macro clicks the middle, so a long line only does if that is where the click was.
+    if line.words.len() > 1 && (at.x - middle.x > 60 || middle.x - at.x > 60) {
+        for word in line.words {
+            if at.x >= word.area.x - 3 && at.x < word.area.x + word.area.width + 3 { return named(lines, word.text, word.area) }
+        }
+    }
+    named(lines, line.text, line.area)
+}
+
+/// The text in quotes, and which one it is if there are several.
+priv fn named(lines: [screen.TextLine], text: str, area: screen.Rect) -> str {
+    let words = quoted(text).replace("{", "{{").replace("}", "}}")
+    let all = screen.find_text(lines, text) catch { _ => return "\"$words\"" }
+    if all.len() < 2 { return "\"$words\"" }
+    // One that is a whole line wins without a number.
+    let whole = [r for r in all if [l.area for l in lines].contains(r)]
+    if whole.len() == 1 && whole[0] == area { return "\"$words\"" }
+    for i in 0..all.len() { if all[i].overlap(area).is_some() { return "${i + 1}${ending(i + 1)} \"$words\"" } }
+    "\"$words\""
+}
+
+priv fn ending(n: u64) -> str {
+    if n % 100 >= 11 && n % 100 <= 13 { return "th" }
+    match n % 10 { 1 => "st", 2 => "nd", 3 => "rd", _ => "th" }
+}

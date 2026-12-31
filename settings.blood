@@ -1,0 +1,256 @@
+/// The tools, their shortcuts, and which ones stand on the main panel.
+namespace toolbox
+
+@derive(Copy, Eq, Show)
+pub enum Tool { Snip, Window, Screen, Record, Text, Color, Mark, Pin, Repeat, Delay }
+
+priv const TOOLS: [Tool; 10] = [.Snip, .Window, .Screen, .Record, .Text, .Color, .Mark, .Pin, .Repeat, .Delay]
+/// The shortcuts after those of the tools: they open the panel and the library.
+priv const OPEN: u64 = 10
+priv const LIBRARY: u64 = 11
+priv const ACTIONS: u64 = 12
+/// How many favorites fit on the main panel.
+priv const FAVORITES: u64 = 3
+
+fn Tool.name(tool: Tool) -> str {
+    match tool {
+        .Snip => "Snip",
+        .Window => "Window",
+        .Screen => "Full screen",
+        .Record => "Record",
+        .Text => "Copy text",
+        .Color => "Pick color",
+        .Mark => "Mark up",
+        .Pin => "Pin",
+        .Repeat => "Same area",
+        .Delay => "Snip in 3 s",
+    }
+}
+
+fn Tool.icon(tool: Tool) -> Icon {
+    match tool { .Snip => .Snip, .Window => .Window, .Screen => .Screen, .Record => .Record, .Mark => .Mark, .Pin => .Pin, .Text => .Text, .Color => .Color, .Repeat => .Repeat, .Delay => .Delay }
+}
+
+/// What it does, short enough for one line of the tools page.
+fn Tool.about(tool: Tool) -> str {
+    match tool {
+        .Snip => "Drag an area or click a window to copy it",
+        .Window => "Click a window to take a picture of it",
+        .Screen => "Takes a picture of the whole monitor",
+        .Record => "Makes a video of an area, a window or a monitor",
+        .Text => "Drag over words on the screen to copy them",
+        .Color => "Click any spot on the screen to copy its color",
+        .Mark => "Snip, then draw arrows, write, or cover things up",
+        .Pin => "Snip something and keep it on top of everything",
+        .Repeat => "Takes the same area as last time again",
+        .Delay => "Gives you 3 seconds to open a menu first",
+    }
+}
+
+/// Always on the main panel, so it can't be a favorite.
+fn Tool.fixed(tool: Tool) -> bool { tool == .Snip || tool == .Window || tool == .Screen }
+
+priv fn action_name(action: u64) -> str { if action == OPEN { "Open toolbox" } else if action == LIBRARY { "Open library" } else { TOOLS[action].name() } }
+
+/// `modifiers`: 1 Alt, 2 Ctrl, 4 Shift. `key` is Windows' number for the key, or 0 for no shortcut.
+@derive(Copy, Eq, Show)
+struct Shortcut { modifiers: u32, key: u32 }
+
+priv const PRINT_SCREEN: u32 = 0x2C
+priv const NO_SHORTCUT: Shortcut = Shortcut { modifiers: 0, key: 0 }
+
+/// Nothing if this key can't be part of a shortcut.
+priv fn key_name(key: u32) -> str {
+    if (key >= 0x30 && key <= 0x39) || (key >= 0x41 && key <= 0x5A) { return std.text.from_utf8_lossy([key.to_u8()]) }
+    if key >= 0x60 && key <= 0x69 { return "Num ${key - 0x60}" }
+    if key >= 0x70 && key <= 0x87 { return "F${key - 0x6F}" }
+    match key {
+        0x2C => "PrtSc",
+        0x20 => "Space",
+        0x13 => "Pause",
+        0x21 => "PgUp",
+        0x22 => "PgDn",
+        0x23 => "End",
+        0x24 => "Home",
+        0x25 => "Left",
+        0x26 => "Up",
+        0x27 => "Right",
+        0x28 => "Down",
+        0x2D => "Insert",
+        0x2E => "Delete",
+        0x5D => "Menu",
+        0x6A => "Num *",
+        0x6B => "Num +",
+        0x6D => "Num -",
+        0x6E => "Num .",
+        0x6F => "Num /",
+        0x91 => "ScrLk",
+        _ => "",
+    }
+}
+
+/// Like `Ctrl+Shift+PrtSc`.
+fn Shortcut.name(s: Shortcut) -> str {
+    if s.key == 0 { return "" }
+    let out = ""
+    if s.modifiers & 2 != 0 { out = "${out}Ctrl+" }
+    if s.modifiers & 1 != 0 { out = "${out}Alt+" }
+    if s.modifiers & 4 != 0 { out = "${out}Shift+" }
+    "$out${key_name(s.key)}"
+}
+
+/// Whether a key can be a shortcut without Ctrl or Alt. A plain letter, an arrow or Delete would stop
+/// working in every other program, and those are needed all the time.
+priv fn stands_alone(key: u32) -> bool {
+    match key {
+        0x13 | 0x21 | 0x22 | 0x23 | 0x24 | 0x2C | 0x2D | 0x5D | 0x91 => true, // Pause, PgUp, PgDn, End, Home, PrtSc, Insert, Menu, ScrLk
+        _ => key >= 0x60 && key <= 0x87, // the number pad and the F keys
+    }
+}
+
+/// Why this can't be a shortcut, or nothing.
+fn Shortcut.refusal(s: Shortcut) -> str {
+    if key_name(s.key).is_empty() { return "That key can't be used" }
+    if !stands_alone(s.key) && s.modifiers & 3 == 0 { return "Add Ctrl or Alt" }
+    if s.modifiers == 1 && (s.key == 0x73 || s.key == 0x20) { return "Windows needs that one" }
+    ""
+}
+
+@derive(Eq, Show)
+struct Settings {
+    shortcuts: Vec<Shortcut>
+    favorites: Vec<Tool>
+    video: Video
+    devices: Devices
+    /// Whether every picture is saved as a file, and whether files are named by what is in them.
+    keep: bool
+    names: bool
+    /// Where files go. The toolbox's own folders if empty.
+    pictures: str
+    videos: str
+    /// The webhook link that macros post to. Whoever has it can post there.
+    discord: str
+    macros: Vec<MacroKey>
+}
+
+priv const ANY: Device = Device { id: "", name: "" }
+
+/// The shortcut that runs a saved macro.
+@derive(Eq, Show)
+struct MacroKey { name: str, shortcut: Shortcut }
+
+fn Settings.new() -> Settings {
+    Settings {
+        shortcuts: [
+            Shortcut { modifiers: 0, key: PRINT_SCREEN }, NO_SHORTCUT, Shortcut { modifiers: 4, key: PRINT_SCREEN },
+            Shortcut { modifiers: 3, key: 0x52 }, Shortcut { modifiers: 6, key: PRINT_SCREEN }, NO_SHORTCUT, NO_SHORTCUT, NO_SHORTCUT, NO_SHORTCUT, NO_SHORTCUT,
+            Shortcut { modifiers: 3, key: 0x42 }, NO_SHORTCUT,
+        ],
+        favorites: [.Text, .Color, .Record],
+        video: Video { sound: false, microphone: false, pointer: true, smooth: true, quality: .Normal, webcam: false, corner: .BottomRight },
+        devices: Devices { microphone: ANY.clone(), program: ANY.clone(), webcam: ANY.clone() },
+        keep: false,
+        names: true,
+        pictures: "",
+        videos: "",
+        discord: "",
+        macros: [],
+    }
+}
+
+// The names in the file. They stay the same when the ones on the screen change.
+priv const FILE_NAMES: [str; 12] = ["snip", "window", "screen", "record", "text", "color", "mark", "pin", "repeat", "delay", "open", "library"]
+
+fn Settings.to_text(s: Settings) -> str {
+    let lines: Vec<str> = []
+    for i in 0..FILE_NAMES.len() { lines.push("${FILE_NAMES[i]} = ${s.shortcuts[i].modifiers} ${s.shortcuts[i].key}") }
+    let starred: Vec<str> = []
+    for tool in s.favorites { for i in 0..TOOLS.len() { if TOOLS[i] == tool { starred.push(FILE_NAMES[i].clone()) } } }
+    lines.push("favorites = ${std.text.join(starred, " ")}")
+    for (name, on) in [("sound", s.video.sound), ("microphone", s.video.microphone), ("pointer", s.video.pointer), ("smooth", s.video.smooth), ("webcam", s.video.webcam), ("keep", s.keep), ("names", s.names)] {
+        lines.push("$name = ${if on { "on" } else { "off" }}")
+    }
+    lines.push("quality = ${match s.video.quality { .Small => "small", .Normal => "normal", .Best => "best" }}")
+    lines.push("corner = ${match s.video.corner { .BottomRight => "bottom-right", .BottomLeft => "bottom-left", .TopRight => "top-right", .TopLeft => "top-left" }}")
+    for (name, device) in [("use-microphone", s.devices.microphone.clone()), ("use-app", s.devices.program.clone()), ("use-webcam", s.devices.webcam.clone())] {
+        // No id has this character.
+        if !device.id.is_empty() { lines.push("$name = ${device.id}|${device.name}") }
+    }
+    if !s.pictures.is_empty() { lines.push("pictures = ${s.pictures}") }
+    if !s.videos.is_empty() { lines.push("videos = ${s.videos}") }
+    if !s.discord.is_empty() { lines.push("discord = ${s.discord}") }
+    for m in s.macros { lines.push("macro = ${m.shortcut.modifiers} ${m.shortcut.key} ${m.name}") }
+    "${std.text.join(lines, "\n")}\n"
+}
+
+/// Whatever it doesn't understand stays as it is in new settings.
+fn Settings.parse(text: str) -> Settings {
+    let s = Settings.new()
+    for line in std.text.lines(text) {
+        let words = std.text.split_whitespace(line)
+        if words.len() < 2 || words[1] != "=" { continue }
+        if words[0] == "favorites" {
+            s.favorites = []
+            for word in words[2..] {
+                for i in 0..TOOLS.len() {
+                    let tool = TOOLS[i]
+                    if FILE_NAMES[i] == word && !tool.fixed() && !s.favorites.contains(tool) && s.favorites.len() < FAVORITES { s.favorites.push(tool) }
+                }
+            }
+            continue
+        }
+        if words[0] == "pictures" || words[0] == "videos" {
+            let folder = std.text.trim(std.text.splitn(line, "=", 2)[1])
+            if words[0] == "pictures" { s.pictures = folder } else { s.videos = folder }
+            continue
+        }
+        if words[0] == "use-microphone" || words[0] == "use-app" || words[0] == "use-webcam" {
+            let parts = std.text.splitn(std.text.trim(std.text.splitn(line, "=", 2)[1]), "|", 2)
+            if parts.len() < 2 || parts[0].is_empty() { continue }
+            let device = Device { id: parts[0].clone(), name: parts[1].clone() }
+            if words[0] == "use-microphone" { s.devices.microphone = device } else if words[0] == "use-app" { s.devices.program = device } else { s.devices.webcam = device }
+            continue
+        }
+        if words.len() == 3 {
+            let on = words[2] == "on"
+            match words[0] {
+                "sound" => { s.video.sound = on }
+                "microphone" => { s.video.microphone = on }
+                "pointer" => { s.video.pointer = on }
+                "discord" => { if automate.is_webhook(words[2]) { s.discord = words[2].clone() } }
+                "keep" => { s.keep = on }
+                "names" => { s.names = on }
+                "smooth" => { s.video.smooth = on }
+                "webcam" => { s.video.webcam = on }
+                "corner" => { s.video.corner = match words[2] { "bottom-left" => Corner.BottomLeft, "top-right" => .TopRight, "top-left" => .TopLeft, _ => .BottomRight } }
+                "quality" => { s.video.quality = match words[2] { "small" => Quality.Small, "best" => .Best, _ => .Normal } }
+                _ => {}
+            }
+            continue
+        }
+        let named = words[0] == "macro" && words.len() > 4
+        if words.len() != 4 && !named { continue }
+        let modifiers = std.num.parse_u32(words[2]) catch { _ => continue }
+        let key = std.num.parse_u32(words[3]) catch { _ => continue }
+        let shortcut = Shortcut { modifiers: modifiers & 7, key }
+        if key != 0 && !shortcut.refusal().is_empty() { continue }
+        if named {
+            if key != 0 && s.macros.len() < 50 { s.macros.push(MacroKey { name: std.text.join(words[4..].to_vec(), " "), shortcut }) }
+            continue
+        }
+        for i in 0..FILE_NAMES.len() { if FILE_NAMES[i] == words[0] { s.shortcuts[i] = shortcut } }
+    }
+    s
+}
+
+/// Settings from a file. New ones if there is none yet.
+priv fn load_settings(path: str) -> Settings needs { std.sys.Fs } {
+    let text: Option<str> = try std.sys.Fs.read_text(path)
+    if text is .Some(found) { Settings.parse(found) } else { Settings.new() }
+}
+
+priv fn save_settings(path: str, settings: Settings) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let end: Option<u64> = try path.rfind("/")
+    if end is .Some(at) { std.sys.Fs.make_dir_all(path[..at].clone())? }
+    std.sys.Fs.write_atomic(path, std.bytes.of_str(settings.to_text()))?
+}

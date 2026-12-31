@@ -1,0 +1,193 @@
+/// Names for pictures and videos, from the program they show and the words in them. All of it is worked
+/// out on this computer.
+namespace toolbox
+
+/// The window a picture shows. `whole` if most of the window is in it.
+@derive(Eq, Show)
+struct Source { program: str, title: str, whole: bool }
+
+/// A picture without its final name. `file` is where the user keeps it, or empty.
+@derive(Eq, Show)
+struct Unnamed { stamp: str, file: str, source: Source }
+
+/// Remembers which window is in front in an area, for the name of the next picture.
+fn App.look_at(mut app: App, area: screen.Rect) needs { screen.Screen } {
+    app.source = .None
+    if !app.panel.settings.names { return }
+    let windows: Vec<screen.Window> = screen.Screen.windows() catch { _ => return }
+    for w in windows {
+        if w.minimized || !w.area.contains(area.center()) || std.text.lower(w.program) == "toolbox.exe" { continue }
+        let shared = w.area.overlap(area) ?? w.area
+        let whole = shared.width.to_i64() * shared.height.to_i64() * 10 >= w.area.width.to_i64() * w.area.height.to_i64() * 6
+        app.source = .Some(Source { program: w.program.clone(), title: w.title.clone(), whole })
+        return
+    }
+}
+
+/// What people call a program.
+priv fn program_name(file: str) -> str {
+    let stem = std.text.lower(file)
+    if stem.ends_with(".exe") { stem = stem[..stem.len() - 4].clone() }
+    match stem {
+        "" | "applicationframehost" => "",
+        "chrome" => "Chrome",
+        "msedge" => "Edge",
+        "code" => "VS Code",
+        "explorer" => "Files",
+        "winword" => "Word",
+        "powerpnt" => "PowerPoint",
+        "windowsterminal" => "Terminal",
+        "mspaint" => "Paint",
+        "vlc" => "VLC",
+        "obs64" => "OBS",
+        _ => if file.byte(0) >= 'a' && file.byte(0) <= 'z' { "${stem[..1].upper()}${stem[1..]}" } else { file[..stem.len()].clone() },
+    }
+}
+
+/// A window's title without the program's name, marks for unsaved changes, and counts of messages.
+priv fn document(title: str, program: str, file: str) -> str {
+    let text = std.text.trim(std.text.replace(title, "\u{200B}", ""))
+    for mark in ["●", "*", "•"] { if text.starts_with(mark) { text = std.text.trim(text[mark.len()..]) } }
+    if text.starts_with("(") {
+        let close: Option<u64> = try text.find(")")
+        if close is .Some(end) { if end < 7 && letters(text[..end]) == 0 { text = std.text.trim(text[end + 1..]) } }
+    }
+    for line in [" — ", " – ", " | "] { text = std.text.replace(text, line, " - ") }
+    let parts = std.text.split(text, " - ")
+    let stem = std.text.lower(file).replace(".exe", "")
+    let last = std.text.lower(parts[parts.len() - 1])
+    let same = program.is_empty() || last.contains(std.text.lower(program)) || last.contains(stem) || std.text.lower(program).contains(last)
+        || last == "visual studio code" || last == "file explorer"
+    if same { parts.truncate(parts.len() - 1) }
+    if stem == "msedge" && !parts.is_empty() {
+        let profile = parts[parts.len() - 1].clone()
+        if parts.len() > 1 && (profile == "Personal" || profile == "Work" || profile.starts_with("Profile ")) { parts.truncate(parts.len() - 1) }
+        let at = parts.len() - 1
+        let pages: Option<u64> = try parts[at].find(" and ")
+        if pages is .Some(cut) { if parts[at].contains(" more page") { parts[at] = parts[at][..cut].clone() } }
+    }
+    std.text.trim(std.text.join(parts, " - "))
+}
+
+priv fn letters(text: str) -> u64 {
+    let n: u64 = 0
+    for c in text.chars() {
+        let code: u32 = c
+        if (code >= 65 && code <= 90) || (code >= 97 && code <= 122) || code >= 0xC0 { n += 1 }
+    }
+    n
+}
+
+/// The line that looks like a heading: the largest one that is mostly words. The first of equals.
+priv fn heading(lines: [screen.TextLine]) -> str {
+    let best: i32 = 0
+    let found = ""
+    for line in lines {
+        let text = std.text.trim(line.text)
+        let count = letters(text)
+        if count < 3 || count * 10 < text.len() * 6 || text.len() > 90 { continue }
+        // Reading isn't exact, so a line has to be clearly larger.
+        if line.area.height * 100 > best * 118 { best = line.area.height; found = text }
+    }
+    found
+}
+
+/// Like `Chrome - Order confirmation`. Nothing if there is nothing to go by.
+fn Source.name(s: Source, lines: [screen.TextLine]) -> str {
+    let program = program_name(s.program)
+    let title = document(s.title, program, s.program)
+    let words = heading(lines)
+    // A picture of a window is about the window, and a piece of one is about what the piece says.
+    let subject = shortened(if (s.whole && !title.is_empty()) || words.is_empty() { title } else { words })
+    // Words that these stand between shouldn't run together.
+    for between in ["/", "\\", "|", ":"] { subject = std.text.replace(subject, between, " ") }
+    subject = std.text.join(std.text.split_whitespace(subject), " ")
+    if subject.is_empty() { return file_name(program) }
+    if program.is_empty() || std.text.lower(subject).contains(std.text.lower(program)) { return file_name(subject) }
+    file_name("$program - $subject")
+}
+
+/// At most about 48 letters, and whole words.
+priv fn shortened(text: str) -> str {
+    if text.len() <= 48 { return text.clone() }
+    let cut = text[..text.floor_char_boundary(48)].clone()
+    let gap: Option<u64> = try cut.rfind(" ")
+    if gap is .Some(space) { if space > 20 { cut = cut[..space].clone() } }
+    while cut.ends_with(",") || cut.ends_with("-") || cut.ends_with(" ") || cut.ends_with(":") { cut = cut[..cut.len() - 1].clone() }
+    cut
+}
+
+/// A path that isn't used yet, with (2) and so on if it has to be.
+priv fn free_path(folder: str, name: str, ending: str) -> str needs { std.sys.Fs } {
+    let path = "$folder/$name$ending"
+    let n: u64 = 2
+    while n < 10000 && (std.sys.Fs.exists(path) catch { _ => false }) { path = "$folder/$name ($n)$ending"; n += 1 }
+    path
+}
+
+priv fn without_ending(name: str) -> str {
+    let end: Option<u64> = try name.rfind(".")
+    if end is .Some(dot) { name[..dot].clone() } else { name.clone() }
+}
+
+/// The name of something recent, or nothing.
+fn App.name_of(app: App, stamp: str) -> str needs { std.sys.Fs } {
+    let found: Option<str> = try std.sys.Fs.read_text("${app.recent()}/$stamp.name")
+    found ?? ""
+}
+
+/// Reads the next picture in a second copy, as that takes a moment.
+fn App.name_next(mut app: App) needs { Desk } {
+    while !app.unnamed.is_empty() {
+        let next = app.unnamed[0]
+        let path = if next.file.is_empty() { "${app.recent()}/${next.stamp}.png" } else { next.file.clone() }
+        let given = std.text.join([path, next.source.program.clone(), next.source.title.clone(), if next.source.whole { "whole" } else { "" }], PART)
+        let done = try Desk.child(2, "name", given)
+        if done is .Ok(_) { return }
+        app.unnamed.remove(0) catch { _ => return }
+    }
+}
+
+/// The first picture has its name now. Nothing if none was found.
+fn App.named(mut app: App, name: str) needs { Desk, std.sys.Clock, std.sys.Fs } {
+    if app.unnamed.is_empty() { return }
+    let done = app.unnamed.remove(0) catch { _ => return }
+    let guess = app.name_of(done.stamp)
+    if !name.is_empty() && name != guess {
+        // It keeps the name it has if it was moved, or is open somewhere.
+        if !done.file.is_empty() {
+            let folder = done.file[..done.file.len() - last_part(done.file).len() - 1].clone()
+            std.sys.Fs.rename(done.file, free_path(folder, name, ".png")) catch { _ => {} }
+        }
+        // Not if it was deleted meanwhile.
+        if std.sys.Fs.exists("${app.recent()}/${done.stamp}.png") catch { _ => false } {
+            std.sys.Fs.write_atomic("${app.recent()}/${done.stamp}.name", std.bytes.of_str(name)) catch { _ => {} }
+        }
+        app.reload_shots()
+    }
+    if app.current == done.stamp && !name.is_empty() {
+        if std.mem.take(mut app.notice) is .Some(open) {
+            let shown = open
+            if shown.subject is .Picture { .. } { shown.detail = name.clone(); app.painted = true }
+            app.notice = .Some(shown)
+        }
+    }
+    app.name_next()
+}
+
+/// In the second copy: finds a name for a picture.
+priv fn run_naming(given: str) -> (u8, str) needs { screen.Reader, std.sys.Clock, std.sys.Fs } {
+    let parts = std.text.split(given, PART)
+    if parts.len() != 4 { return (1, "") }
+    let source = Source { program: parts[1].clone(), title: parts[2].clone(), whole: parts[3] == "whole" }
+    // It may still be on its way to the disk.
+    for _ in 0..100 {
+        let bytes: Option<Vec<u8>> = try std.sys.Fs.read(parts[0])
+        if bytes is .Some(found) {
+            let lines: Vec<screen.TextLine> = try { screen.Reader.read(screen.Picture.decode(found)?, screen.ReadOptions {})? } catch { _ => [] }
+            return (0, source.name(lines))
+        }
+        std.sys.Clock.sleep(std.time.millis(50))
+    }
+    (1, "")
+}

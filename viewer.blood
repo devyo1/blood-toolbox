@@ -1,0 +1,348 @@
+/// The viewer: a picture as large as fits, to look at, zoom into and draw on.
+namespace toolbox
+
+@derive(Copy, Eq, Show)
+priv enum Pencil { Arrow, Square, Pen, Cover }
+
+/// Something drawn on the picture. Points are in the picture's own pixels.
+@derive(Eq, Show)
+struct Mark { pencil: Pencil, points: Vec<(f32, f32)>, color: u32 }
+
+@derive(Copy, Eq, Show)
+priv enum ViewAct { Draw { pencil: Pencil }, Paint { color: u64 }, Undo, Copy, Save, Pin, Close }
+
+priv const PAINTS: [u32; 4] = [0xFFFF3B4A, 0xFFFFC83D, 0xFF36C275, 0xFF4C8DFF]
+priv const BAR_HEIGHT: f32 = 52.0
+priv const FOOT_HEIGHT: f32 = 30.0
+priv const LEAST_WIDTH: f32 = 520.0
+priv const LEAST_HEIGHT: f32 = 120.0
+
+struct Viewer {
+    picture: screen.Picture
+    /// The picture at the size it has while nothing is zoomed, so moving things stays quick.
+    fitted: screen.Picture
+    spot: Spot
+    /// Where the window's corner is, in the screen's pixels.
+    x: i32
+    y: i32
+    /// The size of the window without its shadow.
+    w: f32
+    h: f32
+    since: u64
+    /// How many units a pixel of the picture takes: now, and at least.
+    zoom: f32
+    fit: f32
+    /// The place in the picture that is in the middle.
+    middle: (f32, f32)
+    marks: Vec<Mark>
+    pencil: Option<Pencil>
+    color: u64
+    drawing: bool
+    /// Where the pointer was while the picture is being pushed around.
+    pushing: Option<(f32, f32)>
+    /// Where the pointer was last, for the wheel.
+    pointer: Option<(i32, i32)>
+    buttons: Buttons
+    hint: str
+    /// Whether the marks are only here.
+    unsaved: bool
+    dirty: bool
+}
+
+fn Viewer.new(move picture: screen.Picture, spot: Spot, pencil: Option<Pencil>, now: u64) -> Viewer {
+    let k = spot.scale.to_f32() / 100.0
+    let pw = picture.width.to_f32()
+    let ph = picture.height.to_f32()
+    let most_w = spot.area.width.to_f32() / k - 60.0
+    let most_h = spot.area.height.to_f32() / k - 60.0 - BAR_HEIGHT - FOOT_HEIGHT
+    // Never larger than life, unless the user zooms.
+    let fit = std.num.min(std.num.min(most_w / pw, most_h / ph), 1.0 / k)
+    let w = std.num.max(pw * fit + 24.0, LEAST_WIDTH)
+    let h = std.num.max(ph * fit, LEAST_HEIGHT) + BAR_HEIGHT + FOOT_HEIGHT
+    let longest = std.num.max(pw, ph) * fit * k + 0.5
+    let fitted = picture.shrink_to(std.num.max(longest.to_u32(), 1)) catch { _ => picture.clone() }
+    Viewer {
+        fitted, spot, w, h, since: now, zoom: fit, fit, middle: (pw / 2.0, ph / 2.0), picture,
+        x: spot.area.x + (spot.area.width - ((w + MARGIN * 2.0) * k).to_i32()) / 2,
+        y: spot.area.y + (spot.area.height - ((h + MARGIN * 2.0) * k).to_i32()) / 2,
+        marks: [], pencil, color: 0, drawing: false, pushing: .None, pointer: .None, buttons: Buttons.new(), hint: "", unsaved: false, dirty: true,
+    }
+}
+
+/// The part of the window that shows the picture.
+fn Viewer.view(v: Viewer) -> Box { Box { x: MARGIN + 12.0, y: MARGIN + BAR_HEIGHT, w: v.w - 24.0, h: v.h - BAR_HEIGHT - FOOT_HEIGHT } }
+
+/// Where the picture's corner is in the window.
+fn Viewer.corner(v: Viewer) -> (f32, f32) {
+    let view = v.view()
+    let (mx, my) = v.middle
+    (view.x + view.w / 2.0 - mx * v.zoom, view.y + view.h / 2.0 - my * v.zoom)
+}
+
+fn Viewer.point(v: Viewer, x: i32, y: i32) -> (f32, f32) {
+    let (left, top) = v.corner()
+    ((x.to_f32() - left) / v.zoom, (y.to_f32() - top) / v.zoom)
+}
+
+/// Never more empty space than there has to be.
+fn Viewer.hold(mut v: Viewer) {
+    let view = v.view()
+    let (mx, my) = v.middle
+    v.middle = (kept(mx, v.picture.width.to_f32(), view.w / v.zoom), kept(my, v.picture.height.to_f32(), view.h / v.zoom))
+}
+
+priv fn kept(middle: f32, whole: f32, seen: f32) -> f32 {
+    if seen >= whole { return whole / 2.0 }
+    std.num.max(seen / 2.0, std.num.min(whole - seen / 2.0, middle))
+}
+
+/// Zooms in or out. What is under the pointer stays there.
+fn Viewer.zoom_by(mut v: Viewer, times: f32, x: i32, y: i32) {
+    let (px, py) = v.point(x, y)
+    let largest = std.num.max(8.0 * 100.0 / v.spot.scale.to_f32(), v.fit)
+    let next = std.num.max(v.fit, std.num.min(largest, v.zoom * times))
+    let k = v.zoom / next
+    let (mx, my) = v.middle
+    v.middle = (px + (mx - px) * k, py + (my - py) * k)
+    v.zoom = next
+    v.hold()
+}
+
+fn Viewer.places(v: Viewer) -> Vec<(ViewAct, Box)> {
+    let y = MARGIN + 10.0
+    let out: Vec<(ViewAct, Box)> = []
+    let x = MARGIN + 12.0
+    for pencil in [Pencil.Arrow, .Square, .Pen, .Cover] {
+        out.push((.Draw { pencil }, Box { x, y, w: 32.0, h: 32.0 }))
+        x += 36.0
+    }
+    x += 6.0
+    for color in 0..PAINTS.len() {
+        out.push((.Paint { color }, Box { x, y: y + 3.0, w: 26.0, h: 26.0 }))
+        x += 27.0
+    }
+    out.push((.Undo, Box { x: x + 6.0, y, w: 32.0, h: 32.0 }))
+    let right = MARGIN + v.w - 12.0
+    let i: u64 = 4
+    for act in [ViewAct.Copy, .Save, .Pin, .Close] {
+        out.push((act, Box { x: right - i.to_f32() * 36.0 + 4.0, y, w: 32.0, h: 32.0 }))
+        i -= 1
+    }
+    out
+}
+
+fn ViewAct.name(act: ViewAct) -> str {
+    match act {
+        .Draw { pencil: .Arrow } => "Arrow",
+        .Draw { pencil: .Square } => "Box",
+        .Draw { pencil: .Pen } => "Pen",
+        .Draw { pencil: .Cover } => "Cover something up for good",
+        .Paint { .. } => "Color",
+        .Undo => "Undo (Ctrl+Z)",
+        .Copy => "Copy (Ctrl+C)",
+        .Save => "Save as… (Ctrl+S)",
+        .Pin => "Pin on top of everything",
+        .Close => "Close (Esc)",
+    }
+}
+
+/// What was asked for by a click or key, unless it's done already.
+fn Viewer.handle(mut v: Viewer, event: Event) -> Option<ViewAct> {
+    v.dirty = true
+    let view = v.view()
+    if event is .Move { x, y } {
+        v.pointer = .Some((x, y))
+        if v.drawing { v.stretch(x, y); return .None }
+        if v.pushing is .Some((fx, fy)) {
+            let (mx, my) = v.middle
+            v.middle = (mx - (x.to_f32() - fx) / v.zoom, my - (y.to_f32() - fy) / v.zoom)
+            v.pushing = .Some((x.to_f32(), y.to_f32()))
+            v.hold()
+            return .None
+        }
+    }
+    if event is .Down { x, y } {
+        v.hint = ""
+        if view.holds(x.to_f32(), y.to_f32()) {
+            if v.pencil is .Some(pencil) {
+                let at = v.point(x, y)
+                v.marks.push(Mark { pencil, points: [at, at], color: PAINTS[v.color] })
+                v.drawing = true
+                return .None
+            }
+            if v.zoom > v.fit { v.pushing = .Some((x.to_f32(), y.to_f32())); return .None }
+        }
+    }
+    if event is .Up { x, y } {
+        v.pushing = .None
+        if v.drawing { v.stretch(x, y); v.finish(); return .None }
+    }
+    if event is .Key { code, modifiers } {
+        if modifiers & 2 != 0 {
+            match code { 67 => return .Some(.Copy), 83 => return .Some(.Save), 90 => { v.undo(); return .None }, _ => {} }
+        }
+        if code == 27 { return .Some(.Close) }
+    }
+    let here = v.places()
+    let clicked = v.buttons.handle(event, [area for (_, area) in here])
+    if clicked is .Some(i) {
+        let (act, _) = here[i]
+        match act {
+            .Draw { pencil } => { v.pencil = if v.pencil == .Some(pencil) { .None } else { .Some(pencil) } }
+            .Paint { color } => { v.color = color }
+            .Undo => v.undo(),
+            other => return .Some(other),
+        }
+    }
+    .None
+}
+
+fn Viewer.undo(mut v: Viewer) {
+    v.drawing = false
+    v.marks.truncate(std.num.max(v.marks.len(), 1) - 1)
+    v.unsaved = !v.marks.is_empty()
+}
+
+/// Moves the end of what is being drawn.
+fn Viewer.stretch(mut v: Viewer, x: i32, y: i32) {
+    if v.marks.is_empty() { return }
+    let at = v.point(x, y)
+    let last = v.marks.len() - 1
+    let count = v.marks[last].points.len()
+    if v.marks[last].pencil != .Pen { v.marks[last].points[1] = at; return }
+    let (ax, ay) = at
+    let (bx, by) = v.marks[last].points[count - 1]
+    let away = (ax - bx) * (ax - bx) + (ay - by) * (ay - by)
+    if away * v.zoom * v.zoom >= 2.0 && count < 4000 { v.marks[last].points.push(at) }
+}
+
+/// A click without moving draws nothing.
+fn Viewer.finish(mut v: Viewer) {
+    v.drawing = false
+    if v.marks.is_empty() { return }
+    let last = v.marks.len() - 1
+    let (ax, ay) = v.marks[last].points[0]
+    let (bx, by) = v.marks[last].points[1]
+    let small = (ax - bx) * (ax - bx) + (ay - by) * (ay - by) < 9.0
+    if small && v.marks[last].points.len() == 2 && v.marks[last].pencil != .Pen { v.marks.truncate(last) }
+    v.unsaved = !v.marks.is_empty()
+}
+
+/// True if a click here should move the window: anywhere that isn't a button, and isn't being drawn on.
+fn Viewer.moves_window(v: Viewer, x: i32, y: i32) -> bool {
+    if at_point([area for (_, area) in v.places()], x, y).is_some() { return false }
+    !v.view().holds(x.to_f32(), y.to_f32()) || (v.pencil == .None && v.zoom <= v.fit)
+}
+
+/// How thick lines are, in the picture's pixels.
+priv fn thickness(picture: screen.Picture) -> f32 {
+    std.num.max(3.0, std.num.min(12.0, std.num.max(picture.width, picture.height).to_f32() / 320.0))
+}
+
+/// The picture with everything drawn on it.
+fn Viewer.finished(v: Viewer) -> screen.Picture needs { Desk } fails { Problem } {
+    if v.marks.is_empty() { return v.picture.clone() }
+    Desk.begin_picture(v.picture.width, v.picture.height)?
+    Desk.image(v.picture, 0.0, 0.0, v.picture.width.to_f32(), v.picture.height.to_f32(), 0.0)
+    for mark in v.marks { mark.draw(1.0, 0.0, 0.0, thickness(v.picture)) }
+    Desk.end_picture(v.picture.width, v.picture.height)?
+}
+
+/// Draws with the picture's corner at `x`, `y`, `k` times as large.
+fn Mark.draw(m: Mark, k: f32, x: f32, y: f32, thick: f32) needs { Desk } {
+    let spots = [(x + px * k, y + py * k) for (px, py) in m.points]
+    let (ax, ay) = spots[0]
+    let (bx, by) = spots[1]
+    let line = thick * k
+    let left = std.num.min(ax, bx)
+    let top = std.num.min(ay, by)
+    let w = std.num.max(ax, bx) - left
+    let h = std.num.max(ay, by) - top
+    match m.pencil {
+        .Square => Desk.path([4.0, left, top, w, h, line], CLEAR, CLEAR, m.color, line),
+        // Solid, because a blur can be undone.
+        .Cover => Desk.path([4.0, left, top, w, h, 0.0], 0xFF000000, 0xFF000000, CLEAR, 0.0),
+        .Pen => {
+            let steps: Vec<f32> = [0.0, ax, ay]
+            for (px, py) in spots[1..] { steps.push(1.0); steps.push(px); steps.push(py) }
+            Desk.path(steps, CLEAR, CLEAR, m.color, line)
+        }
+        .Arrow => {
+            let long = std.f32.sqrt(w * w + h * h)
+            if long < 0.5 { return }
+            let ux = (bx - ax) / long
+            let uy = (by - ay) / long
+            let head = std.num.min(line * 4.5, long)
+            let cx = bx - ux * head
+            let cy = by - uy * head
+            let half = head * 0.55
+            Desk.path([0.0, ax, ay, 1.0, bx - ux * head * 0.7, by - uy * head * 0.7], CLEAR, CLEAR, m.color, line)
+            Desk.path([0.0, bx, by, 1.0, cx - uy * half, cy + ux * half, 1.0, cx + uy * half, cy - ux * half, 3.0], m.color, m.color, m.color, line * 0.4)
+        }
+    }
+}
+
+/// Moves everything on by this much time, and shows it. Nothing is left to do once `dirty` is false.
+fn Viewer.present(mut v: Viewer, now: u64, seconds: f32) needs { Desk } {
+    if !v.dirty { return }
+    let shown = eased((now - v.since).to_f32() / 160_000_000.0)
+    v.dirty = v.buttons.animate(seconds, 14) || shown < 1.0
+    Desk.begin(.Viewer, (v.w + MARGIN * 2.0).to_i32() + 1, (v.h + MARGIN * 2.0).to_i32() + 1, v.spot.scale)
+    v.draw()
+    Desk.show(.Viewer, v.x, v.y, (shown * 255.0).to_u32())
+}
+
+fn Viewer.draw(v: Viewer) needs { Desk } {
+    let body = Box { x: MARGIN, y: MARGIN, w: v.w, h: v.h }
+    shadow(body, 14.0)
+    round(body, 14.0, PANEL_TOP, PANEL_BOTTOM, EDGE)
+    let view = v.view()
+    let (left, top) = v.corner()
+    round(view, 4.0, 0xFF0C0D10, 0xFF0C0D10, CLEAR)
+    let pw = v.picture.width.to_f32()
+    let ph = v.picture.height.to_f32()
+    if v.zoom <= v.fit {
+        let k = 100.0 / v.spot.scale.to_f32()
+        Desk.image(v.fitted, left, top, v.fitted.width.to_f32() * k, v.fitted.height.to_f32() * k, 0.0)
+        Desk.clip(view)
+    } else {
+        Desk.clip(view)
+        // Only the part that can be seen, so a large picture stays quick.
+        let from_x = std.num.max(0.0, (view.x - left) / v.zoom).to_i32()
+        let from_y = std.num.max(0.0, (view.y - top) / v.zoom).to_i32()
+        let to_x = std.num.min(pw, (view.x + view.w - left) / v.zoom + 1.0).to_i32()
+        let to_y = std.num.min(ph, (view.y + view.h - top) / v.zoom + 1.0).to_i32()
+        let part = screen.Rect { x: from_x, y: from_y, width: to_x - from_x, height: to_y - from_y }
+        let seen: Option<screen.Picture> = try v.picture.crop(part)
+        if seen is .Some(piece) {
+            Desk.image(piece, left + from_x.to_f32() * v.zoom, top + from_y.to_f32() * v.zoom, part.width.to_f32() * v.zoom, part.height.to_f32() * v.zoom, 0.0)
+        }
+    }
+    for mark in v.marks { mark.draw(v.zoom, left, top, thickness(v.picture)) }
+    Desk.clip(Box { x: 0.0, y: 0.0, w: 0.0, h: 0.0 })
+    let here = v.places()
+    let name = ""
+    for i in 0..here.len() {
+        let (act, place) = here[i]
+        let area = v.buttons.area(i, place)
+        let lit = v.buttons.lit(i)
+        if v.buttons.hover == .Some(i) || v.buttons.focus == .Some(i) { name = act.name() }
+        match act {
+            .Draw { pencil } => icon_button(area, lit, match pencil { .Arrow => .Arrow, .Square => .Square, .Pen => .Pen, .Cover => .Cover }, v.pencil == .Some(pencil)),
+            .Paint { color } => {
+                if v.color == color { round(area.shrunk(1.0), 12.0, CLEAR, CLEAR, 0xFFFFFFFF) }
+                round(area.shrunk(5.0 - lit), 12.0, PAINTS[color], PAINTS[color], CLEAR)
+            }
+            .Undo => icon_button(area, lit, .Undo, false),
+            .Copy => icon_button(area, lit, .Copy, false),
+            .Save => icon_button(area, lit, .Save, false),
+            .Pin => icon_button(area, lit, .Pin, false),
+            .Close => icon_button(area, lit, .Close, false),
+        }
+    }
+    let foot = MARGIN + v.h - FOOT_HEIGHT
+    let percent = (v.zoom * v.spot.scale.to_f32() + 0.5).to_i32()
+    Desk.text("${v.picture.width} × ${v.picture.height}  ·  $percent%", MARGIN + 14.0, foot, 200.0, FOOT_HEIGHT, 12.0, false, .Left, QUIET)
+    let words = if !v.hint.is_empty() { v.hint.clone() } else { name }
+    Desk.text(words, MARGIN + v.w - 294.0, foot, 280.0, FOOT_HEIGHT, 12.0, false, .Right, if v.hint.is_empty() { QUIET } else { INK })
+}

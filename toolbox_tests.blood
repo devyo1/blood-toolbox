@@ -1,0 +1,628 @@
+/// A desk that only remembers what it was asked to do.
+namespace toolbox
+
+priv struct FakeState { answers: Vec<Option<Vec<str>>>, save_to: Option<str>, code: u32, words: str, events: Vec<(Surface, Event)>, log: Vec<str>, picture: Option<screen.Picture>, autostart: bool, taken: Vec<i32>, left: i32, devices: Vec<Device> }
+
+pub service FakeDesk {
+    fn queue(event: Event)
+    fn queue_on(surface: Surface, event: Event)
+    fn next_event() -> (Surface, Event)
+    /// What the user will type into the next question, or `.None` to cancel it.
+    fn answer(parts: Option<Vec<str>>)
+    fn next_answer() -> Option<Vec<str>>
+    /// Where the user will save files.
+    fn set_save_to(path: Option<str>)
+    fn save_to() -> Option<str>
+    /// How the next second copy will have gone.
+    fn set_result(code: u32, words: str)
+    fn result() -> (u32, str)
+    fn note(line: str)
+    /// What happened since the last call.
+    fn take_log() -> Vec<str>
+    fn set_picture(picture: Option<screen.Picture>)
+    fn picture() -> Option<screen.Picture>
+    fn set_on(on: bool)
+    fn on() -> bool
+    fn take_shortcut(id: i32)
+    fn is_taken(id: i32) -> bool
+    /// Moves the pointer to a monitor whose left edge is here.
+    fn move_to(left: i32)
+    fn left() -> i32
+    /// What is plugged in or open.
+    fn plug(devices: Vec<Device>)
+    fn plugged() -> Vec<Device>
+}
+
+priv layer FakeDesk.Memory: FakeDesk {
+    let state: std.sync.Shared<std.sync.Mutex<FakeState>> = std.sync.Shared.new_mutex<FakeState>(
+        FakeState { answers: [], save_to: .None, code: 0, words: "", events: [], log: [], picture: .None, autostart: false, taken: [], left: 0, devices: [] })
+    fn queue(event: Event) { std.sync.Shared.with_mutex(state) { mut s => s.events.push((.Panel, event)) } }
+    fn queue_on(surface: Surface, event: Event) { std.sync.Shared.with_mutex(state) { mut s => s.events.push((surface, event)) } }
+    fn next_event() -> (Surface, Event) { std.sync.Shared.with_mutex(state) { mut s => s.events.remove(0) catch { _ => (Surface.Panel, Event.Nothing) } } }
+    fn answer(parts: Option<Vec<str>>) { std.sync.Shared.with_mutex(state) { mut s => s.answers.push(parts.clone()) } }
+    fn next_answer() -> Option<Vec<str>> { std.sync.Shared.with_mutex(state) { mut s => s.answers.remove(0) catch { _ => Option<Vec<str>>.None } } }
+    fn set_save_to(path: Option<str>) { std.sync.Shared.with_mutex(state) { mut s => s.save_to = path.clone() } }
+    fn save_to() -> Option<str> { std.sync.Shared.with_mutex(state) { mut s => s.save_to.clone() } }
+    fn set_result(code: u32, words: str) { std.sync.Shared.with_mutex(state) { mut s => { s.code = code; s.words = words.clone() } } }
+    fn result() -> (u32, str) { std.sync.Shared.with_mutex(state) { mut s => (s.code, s.words.clone()) } }
+    fn note(line: str) { std.sync.Shared.with_mutex(state) { mut s => s.log.push(line.clone()) } }
+    fn take_log() -> Vec<str> { std.sync.Shared.with_mutex(state) { mut s => { let out = s.log.clone(); s.log = []; out } } }
+    fn set_picture(picture: Option<screen.Picture>) { std.sync.Shared.with_mutex(state) { mut s => s.picture = picture.clone() } }
+    fn picture() -> Option<screen.Picture> { std.sync.Shared.with_mutex(state) { mut s => s.picture.clone() } }
+    fn set_on(on: bool) { std.sync.Shared.with_mutex(state) { mut s => s.autostart = on } }
+    fn on() -> bool { std.sync.Shared.with_mutex(state) { mut s => s.autostart } }
+    fn take_shortcut(id: i32) { std.sync.Shared.with_mutex(state) { mut s => s.taken.push(id) } }
+    fn is_taken(id: i32) -> bool { std.sync.Shared.with_mutex(state) { mut s => s.taken.contains(id) } }
+    fn move_to(left: i32) { std.sync.Shared.with_mutex(state) { mut s => s.left = left } }
+    fn left() -> i32 { std.sync.Shared.with_mutex(state) { mut s => s.left } }
+    fn plug(devices: Vec<Device>) { std.sync.Shared.with_mutex(state) { mut s => s.devices = devices.clone() } }
+    fn plugged() -> Vec<Device> { std.sync.Shared.with_mutex(state) { mut s => s.devices.clone() } }
+}
+
+priv fn title_of(surface: Surface) -> str { match surface { .Panel => "Panel", .Notice => "Notice", .Bar => "Bar", .Library => "Library", .Viewer => "Viewer" } }
+
+priv layer Desk.Fake: Desk needs { FakeDesk, std.sys.Fs } {
+    fn start() fails { Problem } { FakeDesk.note("start") }
+    fn stop() { FakeDesk.note("stop") }
+    fn hotkey(id: i32, modifiers: u32, key: u32) fails { Problem } {
+        if FakeDesk.is_taken(id) { fail .Taken }
+        FakeDesk.note("claim $id")
+    }
+    fn release(id: i32) { FakeDesk.note("release $id") }
+    fn ink(amount: f32) {}
+    fn next(timeout_ms: i32) -> (Surface, Event) { FakeDesk.next_event() }
+    fn work_area() -> (screen.Rect, i32) fails { Problem } { (screen.Rect { x: FakeDesk.left(), y: 0, width: 1920, height: 1040 }, 150) }
+    fn begin(surface: Surface, width: i32, height: i32, scale: i32) {}
+    fn path(steps: [f32], top: u32, bottom: u32, stroke: u32, thickness: f32) {}
+    fn text(text: str, x: f32, y: f32, width: f32, height: f32, size: f32, bold: bool, align: Align, color: u32) {}
+    fn image(picture: screen.Picture, x: f32, y: f32, w: f32, h: f32, radius: f32) {}
+    fn show(surface: Surface, x: i32, y: i32, opacity: u32) { FakeDesk.note("show ${title_of(surface)} $x") }
+    fn hide(surface: Surface) { FakeDesk.note("hide ${title_of(surface)}") }
+    fn snip(choice: Choice) -> (screen.Picture, screen.Rect) fails { Problem } {
+        FakeDesk.note("snip ${match choice { .AreaOrWindow => "AreaOrWindow", .Window => "Window", .Pixel => "Pixel" }}")
+        if FakeDesk.picture() is .Some(picture) { return (picture.clone(), screen.Rect { x: 40, y: 50, width: 30, height: 20 }) }
+        fail .Cancelled
+    }
+    fn clip(area: Box) {}
+    fn drag(surface: Surface) -> screen.Rect fails { Problem } { FakeDesk.note("drag ${title_of(surface)}"); screen.Rect { x: 11, y: 22, width: 1, height: 1 } }
+    fn minimize(surface: Surface) { FakeDesk.note("minimize ${title_of(surface)}") }
+    fn front(surface: Surface) { FakeDesk.note("front ${title_of(surface)}") }
+    fn begin_picture(width: u32, height: u32) fails { Problem } {}
+    fn end_picture(width: u32, height: u32) -> screen.Picture fails { Problem } {
+        // All red, so a marked picture is easy to tell.
+        let pixels: Vec<u8> = []
+        for _ in 0..width * height { pixels.push(255); pixels.push(0); pixels.push(0); pixels.push(255) }
+        screen.Picture.from_pixels(width, height, pixels) catch { _ => fail .Failed { code: 1 } }
+    }
+    fn choose(video: Video) -> (screen.Picture, screen.Rect, Video) fails { Problem } {
+        FakeDesk.note("choose")
+        // The user turns the microphone on.
+        let changed = video
+        changed.microphone = true
+        if FakeDesk.picture() is .Some(picture) { return (picture.clone(), picture.bounds(), changed) }
+        fail .Cancelled
+    }
+    fn record(area: screen.Rect, path: str, video: Video, devices: Devices) fails { Problem } {
+        FakeDesk.note("record ${area.width} ${area.height} ${video.flags()} $path")
+        FakeDesk.note("with <${devices.microphone.id}> <${devices.program.id}> <${devices.webcam.id}>")
+    }
+    fn devices(which: Listing) -> Vec<Device> { FakeDesk.note("list"); FakeDesk.plugged() }
+    fn record_stop() { FakeDesk.note("record stop") }
+    fn outline(area: Option<screen.Rect>) { FakeDesk.note(if area.is_some() { "outline" } else { "no outline" }) }
+    fn pin(picture: screen.Picture, x: i32, y: i32) fails { Problem } { FakeDesk.note("pin $x $y") }
+    fn ask(surface: Surface, title: str, yes: str, fields: [Field]) -> Vec<str> fails { Problem } {
+        FakeDesk.note("ask $title")
+        if FakeDesk.next_answer() is .Some(parts) { return parts.clone() }
+        fail .Cancelled
+    }
+    fn save(picture: screen.Picture, path: str) fails { Problem } {
+        let bytes = picture.to_png() catch { _ => fail .Failed { code: 1 } }
+        std.sys.Fs.write(path, bytes) catch { _ => fail .Failed { code: 1 } }
+    }
+    fn save_as(surface: Surface, video: bool, name: str) -> str fails { Problem } {
+        if FakeDesk.save_to() is .Some(path) { return path.clone() }
+        fail .Cancelled
+    }
+    fn folder(which: Folder) -> str fails { Problem } { match which { .Videos => "C:/Videos", .Documents => "C:/Documents", .Pictures => "C:/Pictures" } }
+    fn pick_folder(surface: Surface, from: str) -> str fails { Problem } {
+        FakeDesk.note("pick $from")
+        if FakeDesk.save_to() is .Some(path) { return path.clone() }
+        fail .Cancelled
+    }
+    fn open(path: str, how: Opening) fails { Problem } { FakeDesk.note("open $path") }
+    fn recycle(path: str) fails { Problem } { std.sys.Fs.remove(path) catch { _ => fail .Failed { code: 1 } } }
+    fn copy_file(path: str) fails { Problem } { FakeDesk.note("copy file") }
+    fn child(slot: u32, mode: str, given: str) fails { Problem } { FakeDesk.note("child $mode $given") }
+    fn child_result(slot: u32) -> (u32, str) fails { Problem } { FakeDesk.result() }
+    fn child_stop(slot: u32) { FakeDesk.note("child stop") }
+    fn child_end(slot: u32) { FakeDesk.note("child end $slot") }
+    fn autostart() -> bool { FakeDesk.on() }
+    fn set_autostart(on: bool) fails { Problem } { FakeDesk.set_on(on) }
+}
+
+priv layer Fakes = { FakeDesk.Memory, Desk.Fake, input.Fake, screen.Fake, automate.FakeWeb.Memory, automate.Web.Fake, Shelves.Memory, Keeping, std.sys.Clock.Test, std.sys.MemFs }
+
+priv fn new_app() -> App needs { std.sys.Clock } { App.new("C:/data/Blood Toolbox", Settings.new()) }
+
+/// Lets this much time pass in small steps, as the real loop does.
+priv fn settle(mut app: App, ms: i64) needs { Desk, input.Clipboard, screen.Screen, screen.Reader, screen.Clipboard, std.sys.Clock, std.sys.Clock.TestControl, std.sys.Fs } {
+    for _ in 0..ms / 10 { std.sys.Clock.Test.advance(std.time.millis(10)); let _ = app.turn() }
+}
+
+/// Opens the panel at the page with this control and clicks the middle of it.
+priv fn click(mut app: App, control: Control) -> bool
+    needs { Desk, FakeDesk, input.Clipboard, screen.Screen, screen.Reader, screen.Clipboard, std.sys.Clock, std.sys.Clock.TestControl, std.sys.Fs } {
+    if !app.panel.open { app.open() }
+    let page: Sheet = .Main
+    for sheet in [Sheet.Tools, .Video, .Saving, .Pick { what: .Webcams, count: 2 }] { if [place.control for place in places(sheet)].contains(control) && control != .Back { page = sheet } }
+    app.panel.turn_to(page)
+    settle(mut app, 500)
+    let _ = FakeDesk.take_log()
+    for place in places(page) {
+        if place.control == control {
+            // Not in the middle, as a smaller one may be there.
+            let x = (place.area.x + std.num.min(place.area.w / 2.0, 20.0)).to_i32()
+            let y = (place.area.y + place.area.h / 2.0).to_i32()
+            for event in [Event.Move { x, y }, Event.Down { x, y }, Event.Up { x, y }] { FakeDesk.queue(event) }
+            return app.turn() && app.turn() && app.turn()
+        }
+    }
+    assert false
+    false
+}
+
+priv fn press(mut app: App, code: i32, modifiers: u32)
+    needs { Desk, FakeDesk, input.Clipboard, screen.Screen, screen.Reader, screen.Clipboard, std.sys.Clock, std.sys.Fs } {
+    FakeDesk.queue(.Key { code, modifiers })
+    assert app.turn()
+}
+
+priv fn title(app: App) -> str { if app.notice is .Some(notice) { notice.title.clone() } else { "" } }
+
+priv fn dot(red: u8, green: u8, blue: u8) -> screen.Picture fails { screen.Error } { screen.Picture.from_pixels(1, 1, [red, green, blue, 255])? }
+
+test "the picture buttons copy what was chosen" {
+    provide { Fakes } {
+        let app = new_app()
+        let picture = screen.Picture.from_pixels(2, 1, [1, 2, 3, 255, 4, 5, 6, 255])?
+        FakeDesk.set_picture(.Some(picture.clone()))
+        for (control, choice) in [(Control.Run { tool: .Snip }, "snip AreaOrWindow"), (Control.Run { tool: .Window }, "snip Window")] {
+            assert click(mut app, control)
+            let log = FakeDesk.take_log()
+            // Our own windows are gone before the screen freezes.
+            assert log.contains("hide Panel") && log.contains(choice)
+            assert log.find_index { l => l == "hide Panel" } < log.find_index { l => l == choice }
+            assert screen.FakeControl.copied() == .Some(picture.clone())
+            assert title(app) == "Copied to clipboard"
+            assert !app.panel.open
+        }
+    }
+}
+
+test "full screen copies the whole monitor" {
+    provide { Fakes } {
+        let app = new_app()
+        assert click(mut app, .Run { tool: .Screen })
+        assert title(app) == "Copied to clipboard"
+        if screen.FakeControl.copied() is .Some(copied) { assert copied.width == 1920 && copied.height == 1080 } else { assert false }
+    }
+}
+
+test "a color is copied as its code" {
+    provide { Fakes } {
+        let app = new_app()
+        FakeDesk.set_picture(.Some(dot(255, 10, 0)?))
+        assert click(mut app, .Slot { slot: 1 })
+        assert input.Clipboard.read()? == .Some("#FF0A00")
+        assert title(app) == "Color copied"
+    }
+}
+
+test "text is copied, and an empty area says so" {
+    provide { Fakes } {
+        let app = new_app()
+        screen.FakeControl.write("Hello", 10, 10)
+        FakeDesk.set_picture(.Some(screen.Screen.capture(screen.Rect { x: 0, y: 0, width: 100, height: 40 }, false)?))
+        assert click(mut app, .Slot { slot: 0 })
+        assert input.Clipboard.read()? == .Some("Hello")
+        FakeDesk.set_picture(.Some(dot(0, 0, 0)?))
+        assert click(mut app, .Slot { slot: 0 })
+        assert title(app) == "That didn't work"
+        assert input.Clipboard.read()? == .Some("Hello")
+    }
+}
+
+test "changing your mind copies nothing" {
+    provide { Fakes } {
+        let app = new_app()
+        for control in [Control.Run { tool: .Snip }, .Run { tool: .Window }, .Slot { slot: 0 }, .Slot { slot: 1 }, .Slot { slot: 2 }] {
+            assert click(mut app, control)
+            assert title(app) == ""
+        }
+        assert screen.FakeControl.copied() == .None
+        assert input.Clipboard.read()? == .None
+    }
+}
+
+test "the switch and quit" {
+    provide { Fakes } {
+        let app = new_app()
+        assert click(mut app, .Autostart)
+        assert FakeDesk.on() && app.panel.autostart && app.panel.open
+        assert click(mut app, .Autostart)
+        assert !FakeDesk.on()
+        assert !click(mut app, .Quit)
+    }
+}
+
+test "letting go somewhere else does nothing" {
+    provide { Fakes } {
+        let app = new_app()
+        app.open()
+        settle(mut app, 400)
+        let from = places(.Main)[1].area
+        let to = places(.Main)[0].area
+        FakeDesk.queue(.Down { x: from.x.to_i32() + 5, y: from.y.to_i32() + 5 })
+        FakeDesk.queue(.Up { x: to.x.to_i32() + 5, y: to.y.to_i32() + 5 })
+        assert app.turn() && app.turn()
+        assert app.panel.open
+        for line in FakeDesk.take_log() { assert !line.starts_with("snip") }
+    }
+}
+
+test "the keyboard reaches every control on both pages" {
+    provide { Fakes } {
+        let app = new_app()
+        app.open()
+        for tools in [Sheet.Main, .Tools, .Video, .Saving] {
+            app.panel.turn_to(tools)
+            for place in places(tools) {
+                press(mut app, 9, 0)
+                assert app.panel.focus == .Some(place.control)
+            }
+            press(mut app, 9, 4)
+            assert app.panel.focus == .Some(places(tools)[places(tools).len() - 2].control)
+        }
+        // From the last page to the tools, and from there to the first.
+        press(mut app, 27, 0)
+        assert app.panel.sheet == .Tools
+        press(mut app, 27, 0)
+        assert app.panel.open && app.panel.sheet == .Main
+        press(mut app, 27, 0)
+        assert !app.panel.open
+    }
+}
+
+test "favorites come and go, three at most, and are kept" {
+    provide { Fakes } {
+        let app = new_app()
+        assert click(mut app, .Star { tool: .Delay })
+        assert app.panel.hint == "Unstar one first" && app.panel.settings.favorites.len() == 3
+        assert click(mut app, .Star { tool: .Text })
+        assert click(mut app, .Star { tool: .Delay })
+        assert app.panel.settings.favorites == [Tool.Color, .Record, .Delay]
+        assert load_settings(app.path).favorites.contains(.Delay) && !load_settings(app.path).favorites.contains(.Text)
+        assert click(mut app, .Star { tool: .Color })
+        // The empty place leads back to the tools.
+        assert click(mut app, .Slot { slot: 2 })
+        assert app.panel.sheet == .Tools
+    }
+}
+
+test "a new shortcut is heard, claimed and kept" {
+    provide { Fakes } {
+        let app = new_app()
+        assert click(mut app, .Bind { action: 5 })
+        // Nothing may swallow the keys meanwhile.
+        assert FakeDesk.take_log().contains("release 1")
+        press(mut app, 17, 2)
+        press(mut app, 67, 0)
+        assert app.panel.hint == "Add Ctrl or Alt"
+        press(mut app, 66, 3)
+        assert app.panel.hint == "Open toolbox has that one"
+        press(mut app, 67, 6)
+        assert app.panel.binding == .None && app.panel.hint == ""
+        assert app.panel.settings.shortcuts[5].name() == "Ctrl+Shift+C"
+        assert load_settings(app.path) == app.panel.settings
+        let log = FakeDesk.take_log()
+        assert log.contains("claim 6") && log.contains("claim 1")
+        FakeDesk.queue(.Hotkey { id: 6 })
+        assert app.turn()
+        assert FakeDesk.take_log().contains("snip Pixel")
+    }
+}
+
+test "changing a shortcut can be cancelled, cleared or refused" {
+    provide { Fakes } {
+        let app = new_app()
+        let before = app.panel.settings.shortcuts[0]
+        assert click(mut app, .Bind { action: 0 })
+        press(mut app, 27, 0)
+        assert app.panel.settings.shortcuts[0] == before && app.panel.open && FakeDesk.take_log().contains("claim 1")
+        // Clicking away cancels as well.
+        assert click(mut app, .Bind { action: 0 })
+        FakeDesk.queue(.Blur)
+        assert app.turn()
+        assert app.panel.binding == .None && FakeDesk.take_log().contains("claim 1")
+        FakeDesk.take_shortcut(1)
+        assert click(mut app, .Bind { action: 0 })
+        press(mut app, 120, 0)
+        assert app.panel.hint == "Another program has it" && app.panel.settings.shortcuts[0] == before
+        press(mut app, 46, 0)
+        assert app.panel.settings.shortcuts[0] == NO_SHORTCUT
+    }
+}
+
+test "the same area again" {
+    provide { Fakes } {
+        let app = new_app()
+        FakeDesk.set_picture(.Some(dot(1, 1, 1)?))
+        app.run_tool(.Repeat)
+        assert FakeDesk.take_log().contains("snip AreaOrWindow")
+        app.run_tool(.Repeat)
+        for line in FakeDesk.take_log() { assert !line.starts_with("snip") }
+        if screen.FakeControl.copied() is .Some(copied) { assert copied.width == 30 && copied.height == 20 } else { assert false }
+    }
+}
+
+test "a delayed snip waits, and another tool cancels it" {
+    provide { Fakes } {
+        let app = new_app()
+        app.run_tool(.Delay)
+        let _ = FakeDesk.take_log()
+        settle(mut app, 2900)
+        assert !FakeDesk.take_log().contains("snip AreaOrWindow")
+        settle(mut app, 200)
+        assert FakeDesk.take_log().contains("snip AreaOrWindow")
+        assert app.due == .None
+        app.run_tool(.Delay)
+        app.run_tool(.Color)
+        let _ = FakeDesk.take_log()
+        settle(mut app, 4000)
+        assert !FakeDesk.take_log().contains("snip AreaOrWindow")
+    }
+}
+
+test "settings survive a file with mistakes in it" {
+    let s = Settings.parse("snip = 2 65\nwindow = 0 65\ncolor = x y\nopen = 3 9999999999999\nfavorites = delay snip delay nonsense\ngarbage\n")
+    assert s.shortcuts[0].name() == "Ctrl+A"
+    assert s.shortcuts[1] == NO_SHORTCUT && s.shortcuts[10] == Settings.new().shortcuts[10]
+    assert s.favorites == [Tool.Delay]
+    assert Settings.parse(s.to_text()) == s
+    assert Settings.parse("") == Settings.new()
+    let kept = Settings.new()
+    kept.video = Video { sound: true, microphone: true, pointer: false, smooth: false, quality: .Best, webcam: false, corner: .BottomRight }
+    kept.keep = true
+    kept.names = false
+    kept.pictures = "D:/My pictures = nice"
+    kept.videos = "E:/"
+    kept.discord = "https://discord.com/api/webhooks/1/a-b_C"
+    kept.video.webcam = true
+    kept.video.corner = .TopLeft
+    kept.devices = Devices {
+        microphone: Device { id: "{0.0.1.00000000}.{1825c733}", name: "Microphone (Yeti = nice)" },
+        program: Device { id: "Rocket League.exe", name: "Rocket | League" },
+        webcam: Device { id: "\\\\?\\usb#vid_046d&pid_0825#{65e8773d}\\global", name: "Webcam" },
+    }
+    assert Settings.parse(kept.to_text()) == kept
+    assert Settings.parse("use-app = nonsense\nuse-webcam = |x\ncorner = middle\n") == Settings.new()
+}
+
+test "the webcam stays off until it's turned on" {
+    assert !Settings.new().video.webcam && Settings.new().video.flags() & 128 == 0
+    provide { Fakes } {
+        let app = new_app()
+        // Using the panel, even its page about recording, doesn't look for webcams.
+        app.open()
+        for sheet in [Sheet.Tools, .Video, .Main] { app.panel.turn_to(sheet); settle(mut app, 500) }
+        assert !FakeDesk.take_log().contains("list")
+        // It can't be turned on without one.
+        assert click(mut app, .Webcam)
+        assert !app.panel.settings.video.webcam && app.panel.hint == "No webcam found"
+        assert click(mut app, .Pick { what: .Webcams })
+        assert app.panel.sheet == .Video
+        FakeDesk.plug([Device { id: "one", name: "Front" }, Device { id: "two", name: "Desk" }])
+        // Choosing one doesn't turn it on either.
+        assert click(mut app, .Pick { what: .Webcams })
+        assert app.panel.sheet == .Pick { what: .Webcams, count: 2 } && app.panel.options.len() == 2
+        app.choose_device(1)
+        assert app.panel.sheet == .Video && app.panel.settings.devices.webcam.id == "two" && !app.panel.settings.video.webcam
+        assert click(mut app, .Webcam)
+        assert app.panel.settings.devices.webcam.id == "two" && load_settings(app.path).video.webcam
+        assert click(mut app, .PutIn { corner: .TopLeft })
+        assert app.panel.settings.video.flags() & 0x3FF == 128 + 768
+        assert click(mut app, .Webcam)
+        assert !load_settings(app.path).video.webcam && app.panel.settings.video.flags() & 0x3FF == 0
+    }
+}
+
+test "a microphone and one app can be chosen" {
+    provide { Fakes } {
+        let app = new_app()
+        FakeDesk.plug([Device { id: "chrome.exe", name: "Google Chrome" }])
+        assert click(mut app, .Pick { what: .Programs })
+        assert app.panel.options.len() == 2 && app.panel.options[0].name == "Every app" && app.panel.options[1].name == "Google Chrome"
+        app.choose_device(1)
+        assert app.panel.settings.video.sound && load_settings(app.path).devices.program.name == "Google Chrome"
+        // It stays in the list while it's closed.
+        FakeDesk.plug([])
+        assert click(mut app, .Pick { what: .Programs })
+        assert app.panel.options.len() == 2
+        app.choose_device(0)
+        assert app.panel.settings.devices.program.id.is_empty()
+        assert click(mut app, .Pick { what: .Microphones })
+        press(mut app, 27, 0)
+        assert app.panel.sheet == .Video && !app.panel.settings.video.microphone
+        press(mut app, 27, 0)
+        assert app.panel.sheet == .Tools
+        assert short_name("Microphone (Yeti Classic)") == "Yeti Classic" && short_name("CABLE (x)") == "CABLE (x)"
+    }
+}
+
+test "a tool explains itself once the pointer rests on it" {
+    for tool in TOOLS { assert tool.about().len() > 10 && tool.about().len() <= 50 }
+    let p = Panel.new(Settings.new())
+    p.open = true
+    p.turn_to(.Tools)
+    for _ in 0..40 { let _ = p.animate(0.05) }
+    p.hover = .Some(.Use { tool: .Pin })
+    for _ in 0..8 { assert p.animate(0.05) }
+    assert p.told == .None // 0.4 s
+    for _ in 0..8 { let _ = p.animate(0.05) }
+    assert p.told == .Some(.Use { tool: .Pin })
+    // The next one comes sooner.
+    p.hover = .Some(.Use { tool: .Text })
+    for _ in 0..4 { let _ = p.animate(0.05) }
+    assert p.told == .Some(.Use { tool: .Text })
+    p.hover = .None
+    for _ in 0..20 { let _ = p.animate(0.05) }
+    assert p.told == .None && !p.animate(0.05)
+    // Passing over it explains nothing.
+    p.hover = .Some(.Use { tool: .Pin })
+    let _ = p.animate(0.05)
+    p.hover = .None
+    for _ in 0..20 { let _ = p.animate(0.05); assert p.told == .None }
+    // Nothing runs while the pointer just rests.
+    p.hover = .Some(.Use { tool: .Pin })
+    for _ in 0..40 { let _ = p.animate(0.05) }
+    assert !p.animate(0.05)
+}
+
+test "keys that nobody types with can stand alone" {
+    for (key, fine) in [(0x2Du32, true), (0x24, true), (0x60, true), (0x7B, true), (0x91, true), (0x41, false), (0x31, false), (0x20, false), (0x25, false), (0x2E, false)] {
+        assert (Shortcut { modifiers: 0, key }).refusal().is_empty() == fine
+        assert (Shortcut { modifiers: 2, key }).refusal().is_empty()
+    }
+    provide { Fakes } {
+        let app = new_app()
+        assert click(mut app, .Bind { action: OPEN })
+        press(mut app, 0x2D, 0)
+        assert app.panel.settings.shortcuts[OPEN].name() == "Insert" && load_settings(app.path).shortcuts[OPEN].name() == "Insert"
+    }
+}
+
+test "how to record is chosen and kept" {
+    provide { Fakes } {
+        let app = new_app()
+        for control in [Control.Sound, .Pointer, .Smooth { on: false }, .Quality { level: .Best }] { assert click(mut app, control) }
+        assert load_settings(app.path).video == Video { sound: true, microphone: false, pointer: false, smooth: false, quality: .Best, webcam: false, corner: .BottomRight }
+        assert app.panel.settings.video.flags() == 89
+        assert click(mut app, .Recordings)
+        assert FakeDesk.take_log().contains("open C:/Videos/Blood Toolbox") && !app.panel.open
+        assert click(mut app, .Github)
+        assert FakeDesk.take_log().contains("open https://github.com/devyo1")
+    }
+}
+
+test "pages turn halfway and back" {
+    let p = Panel.new(Settings.new())
+    p.turn_to(.Tools)
+    let _ = p.animate(0.06)
+    let half = p.turned
+    p.turn_to(.Main)
+    assert half > 0.2 && p.turned == 1.0 - half && p.from == .Tools
+    p.turn_to(.Main)
+    assert p.turned == 1.0 - half
+}
+
+test "everything stops moving, so nothing runs while idle" {
+    provide { Fakes } {
+        let app = new_app()
+        assert app.patience() == -1
+        app.open()
+        assert app.patience() == 0
+        settle(mut app, 1500)
+        assert app.patience() == -1
+        FakeDesk.queue(.Blur)
+        assert app.turn()
+        settle(mut app, 1500)
+        assert app.patience() == -1 && app.panel.opened == 0.0
+        app.say("Hi", "", .Done)
+        settle(mut app, 1000)
+        assert app.patience() > 100
+        settle(mut app, 2500)
+        assert app.patience() == -1 && title(app) == ""
+    }
+}
+
+test "shortcuts work, and taken ones aren't shown" {
+    provide { Fakes } {
+        let app = new_app()
+        FakeDesk.take_shortcut(3)
+        app.claim_all()
+        assert app.panel.shortcut(2) == "" && app.panel.shortcut(4) == "Ctrl+Shift+PrtSc"
+        FakeDesk.queue(.Hotkey { id: 1 })
+        assert app.turn()
+        assert FakeDesk.take_log().contains("snip AreaOrWindow")
+        FakeDesk.queue(.Hotkey { id: 11 })
+        assert app.turn()
+        assert app.panel.open
+    }
+}
+
+test "controls don't overlap and stay inside the panel" {
+    for tools in [Sheet.Main, .Tools, .Video, .Saving, .Pick { what: .Programs, count: 16 }, .Pick { what: .Webcams, count: 3 }] {
+        let here = places(tools)
+        for i in 0..here.len() {
+            let a = here[i].area
+            assert a.x >= MARGIN && a.y >= top_of(tools) && a.x + a.w <= MARGIN + 320.0 && a.y + a.h <= MARGIN + TOOLS_HEIGHT - 8.0
+            for j in 0..i {
+                let b = here[j].area
+                assert here[j].control is .Pick { .. } || a.x + a.w <= b.x || b.x + b.w <= a.x || a.y + a.h <= b.y || b.y + b.h <= a.y
+            }
+        }
+    }
+}
+
+test "colors blend" {
+    assert mixed(0xFF000000, 0xFFFFFFFF, 0.0) == 0xFF000000 && mixed(0xFF000000, 0xFFFFFFFF, 1.0) == 0xFFFFFFFF
+    assert faded(0xFF123456, 0.5) == 0x7F123456
+}
+
+test "the panel stays on its monitor while it closes" {
+    provide { Fakes } {
+        let app = new_app()
+        app.open()
+        settle(mut app, 1000)
+        FakeDesk.move_to(-1920)
+        let _ = FakeDesk.take_log()
+        app.close()
+        settle(mut app, 400)
+        let log = FakeDesk.take_log()
+        assert log.len() > 2
+        for line in log { assert line == "show Panel 1386" || line == "hide Panel" }
+    }
+}
+
+test "every tool can be used from the tools page" {
+    provide { Fakes } {
+        let app = new_app()
+        for (tool, sign) in [(Tool.Snip, "snip AreaOrWindow"), (.Window, "snip Window"), (.Color, "snip Pixel"), (.Record, "choose"), (.Mark, "snip AreaOrWindow"), (.Pin, "snip AreaOrWindow")] {
+            assert click(mut app, .Use { tool })
+            let log = FakeDesk.take_log()
+            assert log.contains("hide Panel") && log.contains(sign) && !app.panel.open
+        }
+        assert click(mut app, .Use { tool: .Delay })
+        assert app.due.is_some()
+        // Nothing overlaps, or two things would be under the pointer.
+        for sheet in [Sheet.Main, .Tools, .Video, .Saving, .Pick { what: .Programs, count: 16 }, .Pick { what: .Webcams, count: 3 }] {
+            let here = places(sheet)
+            assert here.len() <= app.panel.glows.len()
+            for i in 0..here.len() { for j in 0..i {
+                let a = here[i].area
+                let b = here[j].area
+                assert here[j].control is .Pick { .. } || a.x + a.w <= b.x || b.x + b.w <= a.x || a.y + a.h <= b.y || b.y + b.h <= a.y
+            } }
+        }
+    }
+}
+
+test "macros are one click away" {
+    provide { Fakes } {
+        let app = new_app()
+        assert click(mut app, .Macros)
+        assert app.library.open && app.library.page == .Macros && !app.panel.open
+        assert click(mut app, .OpenLibrary)
+        assert app.library.open && !app.panel.open
+    }
+}

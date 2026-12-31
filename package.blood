@@ -1,0 +1,23 @@
+/// A tray app for snipping, screen recording, macros, text shortcuts and more. Build it with `blood build toolbox.main -o toolbox.exe`.
+Package {
+    name: "toolbox"
+    version: "0.2.0"
+    caps: [.Clock, .Env, .Fs, .Stdio]
+    ffi: Ffi {
+        symbols: ["blood_toolbox_*"]
+        windows: Link {
+            c_sources: ["native/toolbox_paint_win.c", "native/toolbox_desk_win.c", "native/toolbox_snip_win.c",
+                "native/toolbox_record_win.c", "native/toolbox_sources_win.c", "native/toolbox_camera_win.c", "native/toolbox_window_win.c", "native/toolbox_files_win.c"]
+            c_flags: ["-std=c11", "-Wall", "-Wextra"]
+            libs: ["user32", "gdi32", "gdiplus", "dwmapi", "shell32", "advapi32", "ole32", "comdlg32", "d3d11", "dxgi", "dxguid", "mfplat", "mfreadwrite", "mfuuid", "strmiids", "mf", "mmdevapi", "version"]
+            // Loaded only once something is recorded, saved or sent, so the app stays light.
+            ld_flags: ["-Wl,/DELAYLOAD:mfplat.dll", "-Wl,/DELAYLOAD:mfreadwrite.dll", "-Wl,/DELAYLOAD:mf.dll", "-Wl,/DELAYLOAD:mmdevapi.dll", "-Wl,/DELAYLOAD:version.dll", "-Wl,/DELAYLOAD:d3d11.dll", "-Wl,/DELAYLOAD:dxgi.dll", "-Wl,/DELAYLOAD:comdlg32.dll", "-Wl,/DELAYLOAD:winhttp.dll"]
+        }
+        common: Link { include_dirs: ["native"] }
+    }
+    deps: [
+        Dep { name: "automate", source: .Git { url: "https://github.com/devyo1/blood-automate.git", tag: "v0.2.1" }, caps: [.Clock], allow_ffi: true }
+        Dep { name: "input", source: .Git { url: "https://github.com/devyo1/blood-input.git", tag: "v0.4.0" }, caps: [.Clock], allow_ffi: true }
+        Dep { name: "screen", source: .Git { url: "https://github.com/devyo1/blood-screen.git", tag: "v0.2.0" }, caps: [.Clock], allow_ffi: true }
+    ]
+}

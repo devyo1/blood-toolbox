@@ -1,0 +1,79 @@
+/// How macros work, and everything a line of one can say.
+namespace toolbox
+
+@derive(Copy, Eq, Show)
+enum GuideKind { Title, Step, Command, Fact }
+
+fn GuideKind.height(kind: GuideKind) -> f32 { match kind { .Title => 38.0, .Step => 52.0, .Command => 40.0, .Fact => 30.0 } }
+
+/// Commands are lines that work in a macro as they are here.
+fn guide() -> Vec<(GuideKind, str, str)> {
+    [
+        (.Step, "Record it", "Press Record, do the thing once, press Stop, and give it a name"),
+        (.Step, "Run it", "Press Run. The Stop button or Ctrl+Alt+End stops it at any time"),
+        (.Step, "Give it a shortcut", "Click Set shortcut next to the macro, then press the keys you want"),
+        (.Step, "Change it", "The pencil opens it as text, with one of these commands on each line"),
+        (.Title, "Choose a program", ""),
+        (.Command, "use \"Notepad\"", "Brings a program to the front. This comes first"),
+        (.Title, "Click", ""),
+        (.Command, "click \"Save\"", "Waits until it sees the word, then clicks it"),
+        (.Command, "double click \"Report\"", "Clicks twice"),
+        (.Command, "right click \"Report\"", "Opens the menu"),
+        (.Command, "click 2nd \"Edit\"", "The second one, counted from the top"),
+        (.Command, "click 40 right of \"Name:\"", "Beside a word, in pixels. Also left of, above, below"),
+        (.Command, "click \"Later\" if there", "Goes on without it if it isn't there"),
+        (.Title, "Type and press keys", ""),
+        (.Command, "type \"Hello\"", "Types text"),
+        (.Command, "type \"Dear {name}\"", "Asks you for the name each time it runs"),
+        (.Command, "type \"{password}\"", "Asks as well, and hides what you type"),
+        (.Command, "press ctrl+s", "Presses keys together"),
+        (.Command, "press tab tab enter", "Presses keys one after another"),
+        (.Command, "scroll down 3", "Turns the mouse wheel. Also scroll up"),
+        (.Title, "Wait", ""),
+        (.Command, "wait 2 seconds", "Just waits"),
+        (.Command, "wait for \"Done\"", "Until a word shows up, for 10 seconds at most"),
+        (.Command, "wait for \"Done\" up to 2 minutes", "The same, with more patience"),
+        (.Command, "wait until gone \"Loading\"", "Until a word is gone"),
+        (.Title, "Screenshots", ""),
+        (.Command, "screenshot", "Saves a picture of the program's window"),
+        (.Command, "screenshot as \"Order {number}\"", "Saves it with this name"),
+        (.Command, "full screenshot", "Saves the whole screen, with everything that's open"),
+        (.Title, "Discord", ""),
+        (.Command, "discord \"Order is done\"", "Posts a message to your channel"),
+        (.Command, "discord \"Done\" with screenshot", "With a picture. Also with full screenshot"),
+        (.Command, "discord screenshot", "Just the picture"),
+        (.Fact, "In Discord: the channel's settings > Integrations > Webhooks > New Webhook > Copy Webhook URL.", ""),
+        (.Fact, "Then press Discord on the Macros page and paste the link. Anyone who has it can post there.", ""),
+        (.Title, "Notes", ""),
+        (.Command, "# Fill in the form", "A note for yourself. The macro skips it"),
+        (.Title, "Good to know", ""),
+        (.Fact, "If a word is there twice, the macro stops and doesn't guess. Say which one, like 2nd.", ""),
+        (.Fact, "It only clicks and types in the program you chose. If you switch to another, it stops.", ""),
+        (.Fact, "Recording keeps what you type, passwords too. Change that line to type \"{password}\".", ""),
+    ]
+}
+
+priv fn draw_guide(at: u64, area: Box, lit: f32) needs { Desk } {
+    let (kind, name, words) = guide()[at]
+    match kind {
+        .Title => Desk.text(name, area.x + 2.0, area.y + 6.0, area.w, area.h - 6.0, 13.0, true, .Left, INK),
+        .Step => {
+            card(area, 0.0)
+            let disc = Box { x: area.x + 12.0, y: area.y + 11.0, w: 24.0, h: 24.0 }
+            round(disc, 12.0, RED_LIGHT, RED_DEEP, CLEAR)
+            Desk.text("${at + 1}", disc.x, disc.y, disc.w, disc.h, 12.0, true, .Center, 0xFFFFFFFF)
+            Desk.text(name, area.x + 50.0, area.y + 4.0, 560.0, 20.0, 13.0, true, .Left, INK)
+            Desk.text(words, area.x + 50.0, area.y + 22.0, 570.0, 18.0, 12.0, false, .Left, QUIET)
+        }
+        .Command => {
+            card(area, lit)
+            Desk.text(name, area.x + 14.0, area.y, 236.0, area.h, 13.0, true, .Left, mixed(0xFFFF8A94, 0xFFFFB3B9, lit))
+            Desk.text(words, area.x + 256.0, area.y, 340.0, area.h, 12.0, false, .Left, mixed(QUIET, INK, lit))
+            if lit > 0.02 { icon(.Copy, area.x + area.w - 30.0, area.y + 9.0, 16.0, faded(RED, lit)) }
+        }
+        .Fact => {
+            round(Box { x: area.x + 6.0, y: area.y + 10.0, w: 5.0, h: 5.0 }, 2.5, RED, RED, CLEAR)
+            Desk.text(name, area.x + 22.0, area.y, 600.0, area.h, 12.0, false, .Left, QUIET)
+        }
+    }
+}

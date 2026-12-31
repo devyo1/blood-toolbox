@@ -1,0 +1,483 @@
+/// The library: a window with recent snips and recordings, saved macros, and text shortcuts.
+namespace toolbox
+
+@derive(Copy, Eq, Show)
+priv enum Page { Recent, Macros, Phrases, Guide }
+
+@derive(Copy, Eq, Show)
+priv enum ItemAct { Open, Copy, Pin, Folder, Save, Run, Bind, Edit, Delete }
+
+@derive(Copy, Eq, Show)
+priv enum LibraryAct { Go { page: Page }, Snip, Minimize, Close, NewMacro, RecordMacro, Discord, NewPhrase, Item { at: u64, act: ItemAct } }
+
+/// Something recent. Its files are called `name` with different endings.
+struct Shot {
+    name: str
+    /// Where the recording is, if it is one.
+    video: Option<str>
+    thumb: Option<screen.Picture>
+    label: str
+}
+
+/// A macro in the macros folder. `detail` says how long it is, or what is wrong with it.
+@derive(Eq, Show)
+struct Saved { name: str, detail: str, well: bool }
+
+/// Typing `trigger` anywhere turns it into `text`.
+@derive(Eq, Show)
+struct Phrase { trigger: str, text: str }
+
+struct Library {
+    open: bool
+    since: u64
+    spot: Spot
+    x: i32
+    y: i32
+    /// Whether the user has seen it before, so it comes back where it was.
+    placed: bool
+    page: Page
+    shots: Vec<Shot>
+    macros: Vec<Saved>
+    phrases: Vec<Phrase>
+    /// How far the list has moved up, and how far it should.
+    scroll: f32
+    goal: f32
+    buttons: Buttons
+    /// The macro whose shortcut is being changed.
+    binding: Option<u64>
+    hint: str
+    dirty: bool
+}
+
+priv const LIBRARY_WIDTH: f32 = 840.0
+priv const LIBRARY_HEIGHT: f32 = 560.0
+priv const LIST: Box = Box { x: 212.0, y: 128.0, w: 636.0, h: 440.0 }
+priv const CARD_WIDTH: f32 = 204.0
+priv const CARD_HEIGHT: f32 = 152.0
+priv const LINE_HEIGHT: f32 = 58.0
+
+fn Library.new() -> Library {
+    Library {
+        open: false, since: 0, spot: Spot { area: screen.Rect { x: 0, y: 0, width: 0, height: 0 }, scale: 100 }, x: 0, y: 0, placed: false,
+        page: .Recent, shots: [], macros: [], phrases: [], scroll: 0.0, goal: 0.0, buttons: Buttons.new(), binding: .None, hint: "", dirty: false,
+    }
+}
+
+fn Library.count(l: Library) -> u64 { match l.page { .Recent => l.shots.len(), .Macros => l.macros.len(), .Phrases => l.phrases.len(), .Guide => guide().len() } }
+
+/// Where an item stands, wherever the list has moved to.
+fn Library.item(l: Library, at: u64) -> Box {
+    if l.page == .Recent {
+        return Box { x: LIST.x + (at % 3).to_f32() * (CARD_WIDTH + 12.0), y: LIST.y + (at / 3).to_f32() * (CARD_HEIGHT + 12.0) - l.scroll, w: CARD_WIDTH, h: CARD_HEIGHT }
+    }
+    if l.page == .Guide {
+        let y = LIST.y - l.scroll
+        let lines = guide()
+        for i in 0..at { let (kind, _, _) = lines[i]; y += kind.height() }
+        let (kind, _, _) = lines[at]
+        return Box { x: LIST.x, y, w: LIST.w, h: kind.height() - 6.0 }
+    }
+    Box { x: LIST.x, y: LIST.y + at.to_f32() * LINE_HEIGHT - l.scroll, w: LIST.w, h: LINE_HEIGHT - 8.0 }
+}
+
+/// How far the list can move.
+fn Library.most(l: Library) -> f32 {
+    let count = l.count()
+    if count == 0 { return 0.0 }
+    let last = l.item(count - 1)
+    std.num.max(0.0, last.y + l.scroll + last.h - LIST.y - LIST.h + 8.0)
+}
+
+fn Library.places(l: Library) -> Vec<(LibraryAct, Box)> {
+    let left = MARGIN
+    let right = MARGIN + LIBRARY_WIDTH
+    let out: Vec<(LibraryAct, Box)> = []
+    let y = MARGIN + 60.0
+    for page in [Page.Recent, .Macros, .Phrases] {
+        out.push((.Go { page }, Box { x: left + 12.0, y, w: 160.0, h: 38.0 }))
+        y += 42.0
+    }
+    out.push((.Snip, Box { x: left + 12.0, y: MARGIN + LIBRARY_HEIGHT - 52.0, w: 160.0, h: 40.0 }))
+    match l.page {
+        .Recent => {}
+        .Macros => {
+            out.push((.Discord, Box { x: right - 388.0, y: MARGIN + 58.0, w: 90.0, h: 32.0 }))
+            out.push((.Go { page: .Guide }, Box { x: right - 290.0, y: MARGIN + 58.0, w: 78.0, h: 32.0 }))
+            out.push((.NewMacro, Box { x: right - 204.0, y: MARGIN + 58.0, w: 72.0, h: 32.0 }))
+            out.push((.RecordMacro, Box { x: right - 124.0, y: MARGIN + 58.0, w: 108.0, h: 32.0 }))
+        }
+        .Phrases => out.push((.NewPhrase, Box { x: right - 88.0, y: MARGIN + 58.0, w: 72.0, h: 32.0 })),
+        .Guide => out.push((.Go { page: .Macros }, Box { x: right - 92.0, y: MARGIN + 58.0, w: 76.0, h: 32.0 })),
+    }
+    let lines = if l.page == .Guide { guide() } else { [] }
+    for at in 0..l.count() {
+        let area = l.item(at)
+        match l.page {
+            .Recent => {
+                out.push((.Item { at, act: .Open }, area))
+                let acts: Vec<ItemAct> = if l.shots[at].video.is_some() { [.Copy, .Folder, .Delete] } else { [.Copy, .Pin, .Save, .Delete] }
+                let x = area.x + area.w - acts.len().to_f32() * 32.0 - 6.0
+                for act in acts { out.push((.Item { at, act }, Box { x, y: area.y + 82.0, w: 30.0, h: 28.0 })); x += 32.0 }
+            }
+            .Macros => {
+                let end = area.x + area.w
+                out.push((.Item { at, act: .Bind }, Box { x: end - 282.0, y: area.y + 12.0, w: 122.0, h: 26.0 }))
+                out.push((.Item { at, act: .Run }, Box { x: end - 152.0, y: area.y + 10.0, w: 66.0, h: 30.0 }))
+                out.push((.Item { at, act: .Edit }, Box { x: end - 78.0, y: area.y + 10.0, w: 32.0, h: 30.0 }))
+                out.push((.Item { at, act: .Delete }, Box { x: end - 42.0, y: area.y + 10.0, w: 32.0, h: 30.0 }))
+            }
+            .Guide => { let (kind, _, _) = lines[at]; if kind == .Command { out.push((.Item { at, act: .Copy }, area)) } }
+            .Phrases => {
+                let end = area.x + area.w
+                out.push((.Item { at, act: .Edit }, Box { x: end - 78.0, y: area.y + 10.0, w: 32.0, h: 30.0 }))
+                out.push((.Item { at, act: .Delete }, Box { x: end - 42.0, y: area.y + 10.0, w: 32.0, h: 30.0 }))
+            }
+        }
+    }
+    out.push((.Minimize, Box { x: right - 80.0, y: MARGIN + 10.0, w: 32.0, h: 30.0 }))
+    out.push((.Close, Box { x: right - 44.0, y: MARGIN + 10.0, w: 32.0, h: 30.0 }))
+    out
+}
+
+/// What can be reached: only the part of the list that shows.
+priv fn reachable(places: [(LibraryAct, Box)]) -> Vec<Box> {
+    let out: Vec<Box> = []
+    for (act, area) in places {
+        let seen = area
+        if act is .Item { .. } {
+            let top = std.num.max(area.y, LIST.y)
+            let end = std.num.min(area.y + area.h, LIST.y + LIST.h)
+            seen = Box { x: area.x, y: top, w: area.w, h: std.num.max(end - top, 0.0) }
+        }
+        out.push(seen)
+    }
+    out
+}
+
+fn Library.handle(mut l: Library, event: Event) -> Option<LibraryAct> {
+    l.dirty = true
+    if event is .Wheel { by } { l.move_to(l.goal - by.to_f32() * 0.8); return .None }
+    if event is .Down { .. } { l.hint = "" }
+    let here = l.places()
+    let clicked = l.buttons.handle(event, reachable(here))
+    if event is .Key { code: 9, .. } {
+        // Bring what was reached into sight.
+        if l.buttons.focus is .Some(i) {
+            let (act, area) = here[i]
+            if act is .Item { at, .. } {
+                let whole = l.item(at)
+                if area.y < LIST.y { l.move_to(whole.y + l.scroll - LIST.y) }
+                if whole.y + whole.h > LIST.y + LIST.h { l.move_to(whole.y + l.scroll + whole.h - LIST.y - LIST.h + 8.0) }
+            }
+        }
+    }
+    if clicked is .Some(i) { let (act, _) = here[i]; return .Some(act) }
+    .None
+}
+
+fn Library.move_to(mut l: Library, goal: f32) { l.goal = std.num.max(0.0, std.num.min(goal, l.most())) }
+
+fn Library.turn_to(mut l: Library, page: Page) {
+    l.page = page
+    l.scroll = 0.0
+    l.goal = 0.0
+    l.hint = ""
+    l.binding = .None
+    l.buttons = Buttons.new()
+    l.dirty = true
+}
+
+/// True if a click here should move the window.
+fn Library.moves_window(l: Library, x: i32, y: i32) -> bool {
+    let fy = y.to_f32()
+    fy >= MARGIN && fy < MARGIN + 52.0 && at_point(reachable(l.places()), x, y).is_none()
+}
+
+fn Library.present(mut l: Library, now: u64, seconds: f32, settings: Settings, taken: [str]) needs { Desk } {
+    if !l.open || !l.dirty { return }
+    let shown = eased((now - l.since).to_f32() / 180_000_000.0)
+    l.goal = std.num.min(l.goal, l.most())
+    let still = approach(mut l.scroll, l.goal, seconds, 18.0)
+    let here = l.places()
+    l.dirty = l.buttons.animate(seconds, here.len()) || !still || shown < 1.0
+    Desk.begin(.Library, (LIBRARY_WIDTH + MARGIN * 2.0).to_i32(), (LIBRARY_HEIGHT + MARGIN * 2.0).to_i32(), l.spot.scale)
+    l.draw(here, settings, taken)
+    Desk.show(.Library, l.x, l.y + ((1.0 - shown) * 14.0).to_i32(), (shown * 255.0).to_u32())
+}
+
+fn Library.draw(l: Library, here: [(LibraryAct, Box)], settings: Settings, taken: [str]) needs { Desk } {
+    let body = Box { x: MARGIN, y: MARGIN, w: LIBRARY_WIDTH, h: LIBRARY_HEIGHT }
+    shadow(body, 14.0)
+    round(body, 14.0, PANEL_TOP, PANEL_BOTTOM, EDGE)
+    logo(MARGIN + 16.0, MARGIN + 14.0, 24.0)
+    Desk.text("Blood Toolbox", MARGIN + 46.0, MARGIN + 12.0, 200.0, 28.0, 15.0, true, .Left, INK)
+    Desk.path([0.0, MARGIN + 180.5, MARGIN + 56.0, 1.0, MARGIN + 180.5, MARGIN + LIBRARY_HEIGHT - 12.0], CLEAR, CLEAR, EDGE, 1.0)
+    let title = match l.page { .Recent => "Recent", .Macros => "Macros", .Phrases => "Text shortcuts", .Guide => "How macros work" }
+    Desk.text(title, LIST.x, MARGIN + 58.0, 220.0, 32.0, 18.0, true, .Left, INK)
+    let words = if !l.hint.is_empty() { l.hint.clone() } else if l.binding.is_some() { "Esc cancels, Del clears" } else { l.advice() }
+    let (from, room): (f32, f32) = match l.page { .Recent => (150.0, 470.0), .Macros => (80.0, 176.0), .Phrases => (150.0, 390.0), .Guide => (180.0, 370.0) }
+    Desk.text(words, LIST.x + from, MARGIN + 58.0, room, 32.0, 12.0, false, .Left, if l.hint.is_empty() { QUIET } else { AMBER })
+    if l.count() == 0 { l.draw_empty() }
+    // The list first, cut off at its edges. Everything else stands still.
+    Desk.clip(LIST)
+    for at in 0..l.count() {
+        let area = l.item(at)
+        if area.y > LIST.y + LIST.h || area.y + area.h < LIST.y { continue }
+        // An item is lit with any of its buttons.
+        let lit: f32 = 0.0
+        for i in 0..here.len() { let (act, _) = here[i]; if act is .Item { at: other, .. } { if other == at { lit = std.num.max(lit, l.buttons.lit(i)) } } }
+        match l.page { .Recent => l.draw_shot(at, area, lit), .Macros => l.draw_macro(at, area), .Phrases => l.draw_phrase(at, area), .Guide => draw_guide(at, area, lit) }
+        for i in 0..here.len() {
+            let (act, place) = here[i]
+            if act is .Item { at: other, act: what } { if other == at { l.draw_item_button(at, what, l.buttons.area(i, place), l.buttons.lit(i), lit, settings, taken) } }
+        }
+    }
+    Desk.clip(Box { x: 0.0, y: 0.0, w: 0.0, h: 0.0 })
+    l.draw_bar()
+    for i in 0..here.len() {
+        let (act, place) = here[i]
+        let area = l.buttons.area(i, place)
+        let lit = l.buttons.lit(i)
+        match act {
+            .Go { page: .Guide } => word_button(area, lit, .Help, "Help", false),
+            .Go { page } => {
+                if place.x > LIST.x { word_button(area, lit, .Back, "Back", false); continue }
+                let chosen = l.page == page || (l.page == .Guide && page == .Macros)
+                let back = if chosen { 0xFF2C2228 } else { faded(TILE, lit) }
+                round(area, 9.0, back, back, CLEAR)
+                let (kind, name) = match page { .Recent => (Icon.Library, "Recent"), .Macros => (Icon.Macro, "Macros"), _ => (Icon.Phrase, "Text shortcuts") }
+                icon(kind, area.x + 11.0, area.y + 10.0, 18.0, if chosen { RED } else { mixed(0xFFD7D8DE, RED, lit) })
+                Desk.text(name, area.x + 40.0, area.y, area.w - 44.0, area.h, 13.0, chosen, .Left, INK)
+            }
+            .Snip => {
+                round(area, 10.0, mixed(RED_LIGHT, 0xFFFF5663, lit), mixed(RED_DEEP, 0xFFD0152C, lit), 0x30FFFFFF)
+                icon(.Snip, area.x + 14.0, area.y + 11.0, 18.0, 0xFFFFFFFF)
+                Desk.text("New snip", area.x + 42.0, area.y, 100.0, area.h, 13.0, true, .Left, 0xFFFFFFFF)
+            }
+            .Minimize => icon_button(area, lit, .Minimize, false),
+            .Close => icon_button(area, lit, .Close, false),
+            .NewMacro => word_button(area, lit, .Add, "New", false),
+            .RecordMacro => word_button(area, lit, .Record, "Record", true),
+            .Discord => word_button(area, lit, .Send, "Discord", false),
+            .NewPhrase => word_button(area, lit, .Add, "New", true),
+            .Item { .. } => {}
+        }
+    }
+}
+
+/// What helps to know on this page.
+fn Library.advice(l: Library) -> str {
+    match l.page {
+        .Recent => if l.shots.is_empty() { "" } else { "The last $KEPT are kept on this computer" },
+        .Macros => "Recordings keep passwords too",
+        .Phrases => if l.phrases.is_empty() { "" } else { "Type one in any program" },
+        .Guide => "Click a line to copy it",
+    }
+}
+
+fn Library.draw_empty(l: Library) needs { Desk } {
+    let (kind, title, words) = match l.page {
+        .Recent => (Icon.Library, "Nothing here yet", "Snips and recordings show up here"),
+        .Macros => (Icon.Macro, "No macros yet", "Press Record, do something once, and let it repeat that"),
+        _ => (Icon.Phrase, "No text shortcuts yet", "Make :mail turn into your address, in any program"),
+    }
+    let y = LIST.y + 130.0
+    icon(kind, LIST.x + LIST.w / 2.0 - 20.0, y, 40.0, 0xFF5A5C66)
+    Desk.text(title, LIST.x, y + 52.0, LIST.w, 26.0, 15.0, true, .Center, INK)
+    Desk.text(words, LIST.x, y + 78.0, LIST.w, 22.0, 13.0, false, .Center, QUIET)
+}
+
+/// Shows where in the list you are, if it doesn't all fit.
+fn Library.draw_bar(l: Library) needs { Desk } {
+    let most = l.most()
+    if most < 1.0 { return }
+    let long = LIST.h * LIST.h / (LIST.h + most)
+    round(Box { x: LIST.x + LIST.w + 4.0, y: LIST.y + (LIST.h - long) * l.scroll / most, w: 4.0, h: long }, 2.0, 0xFF44464F, 0xFF44464F, CLEAR)
+}
+
+fn Library.draw_shot(l: Library, at: u64, area: Box, lit: f32) needs { Desk } {
+    let shot = l.shots[at]
+    card(area, lit)
+    let frame = Box { x: area.x + 4.0, y: area.y + 4.0, w: area.w - 8.0, h: 112.0 }
+    round(frame, 7.0, 0xFF0C0D10, 0xFF0C0D10, CLEAR)
+    if shot.thumb is .Some(picture) {
+        let w = picture.width.to_f32()
+        let h = picture.height.to_f32()
+        let k = std.num.min(std.num.min(frame.w / w, frame.h / h), 1.0)
+        Desk.image(picture, frame.x + (frame.w - w * k) / 2.0, frame.y + (frame.h - h * k) / 2.0, w * k, h * k, 6.0)
+    }
+    if shot.video.is_some() {
+        let disc = Box { x: frame.x + frame.w / 2.0 - 18.0, y: frame.y + frame.h / 2.0 - 18.0, w: 36.0, h: 36.0 }
+        round(disc, 18.0, 0xB0000000, 0xB0000000, 0x60FFFFFF)
+        icon(.Play, disc.x + 9.0, disc.y + 8.0, 20.0, mixed(0xFFFFFFFF, RED, lit))
+    }
+    Desk.text(l.said(at, shot.label), area.x + 10.0, area.y + 118.0, area.w - 20.0, 32.0, 12.0, false, .Left, mixed(QUIET, INK, lit))
+}
+
+/// The name of the button under the pointer if it belongs to this item, else these words.
+fn Library.said(l: Library, at: u64, words: str) -> str {
+    let near = if l.buttons.hover.is_some() { l.buttons.hover } else { l.buttons.focus }
+    if near is .Some(i) {
+        let here = l.places()
+        if i < here.len() {
+            let (act, _) = here[i]
+            if act is .Item { at: other, act: what } {
+                if other == at {
+                    match what { .Copy => return "Copy", .Pin => return "Pin on top", .Folder => return "Show in its folder", .Save => return "Save as…", .Delete => return "Delete", _ => {} }
+                }
+            }
+        }
+    }
+    words.clone()
+}
+
+fn Library.draw_macro(l: Library, at: u64, area: Box) needs { Desk } {
+    let saved = l.macros[at]
+    card(area, 0.0)
+    icon(.Macro, area.x + 14.0, area.y + 15.0, 20.0, if saved.well { RED } else { AMBER })
+    Desk.text(saved.name, area.x + 46.0, area.y + 6.0, 296.0, 20.0, 13.0, true, .Left, INK)
+    Desk.text(saved.detail, area.x + 46.0, area.y + 25.0, 296.0, 18.0, 12.0, false, .Left, if saved.well { QUIET } else { AMBER })
+}
+
+fn Library.draw_phrase(l: Library, at: u64, area: Box) needs { Desk } {
+    let phrase = l.phrases[at]
+    card(area, 0.0)
+    Desk.text(phrase.trigger, area.x + 16.0, area.y, 126.0, area.h, 13.0, true, .Left, RED)
+    let short = std.text.replace(phrase.text, "\n", " ")
+    Desk.text(short[..short.floor_char_boundary(std.num.min(short.len(), 160))].clone(), area.x + 150.0, area.y, 390.0, area.h, 13.0, false, .Left, INK)
+}
+
+fn Library.draw_item_button(l: Library, at: u64, act: ItemAct, area: Box, lit: f32, near: f32, settings: Settings, taken: [str]) needs { Desk } {
+    match act {
+        .Open => {}
+        .Run => word_button(area, lit, .Play, "Run", true),
+        .Bind => {
+            let name = l.macros[at].name
+            let elsewhere = taken.find_index { t => t == name }.is_some()
+            pill(area, lit, settings.macro_shortcut(name).name(), l.binding == .Some(at), elsewhere)
+        }
+        other => {
+            let kind: Icon = match other { .Copy => .Copy, .Pin => .Pin, .Folder => .Folder, .Save => .Save, .Edit => .Edit, _ => .Delete }
+            if l.page == .Guide { return } // the whole line is the button
+            if l.page != .Recent { icon_button(area, lit, kind, false); return }
+            // On pictures they only show while the pointer is near.
+            if near < 0.05 { return }
+            round(area, 8.0, faded(0xE018191D, near), faded(0xE018191D, near), faded(0x50FFFFFF, near))
+            icon(kind, area.x + 6.0, area.y + 5.0, 18.0, faded(mixed(0xFFFFFFFF, RED, lit), near))
+        }
+    }
+}
+
+fn Settings.macro_shortcut(s: Settings, name: str) -> Shortcut {
+    for m in s.macros { if m.name == name { return m.shortcut } }
+    NO_SHORTCUT
+}
+
+// ---- Files
+
+/// How many recent things are kept.
+priv const KEPT: u64 = 24
+
+/// Every recent thing in a folder, newest first. Pictures are loaded only if they'll be seen.
+priv fn load_shots(folder: str, today: str) -> Vec<Shot> needs { std.sys.Fs } {
+    let names = recent_names(folder)
+    let out: Vec<Shot> = []
+    for name in names {
+        let thumb: Option<screen.Picture> = .None
+        let bytes: Option<Vec<u8>> = try std.sys.Fs.read("$folder/$name.thumb")
+        if bytes is .Some(found) { thumb = (try screen.Picture.decode(found)).ok() }
+        let video: Option<str> = try std.sys.Fs.read_text("$folder/$name.video")
+        let called: Option<str> = try std.sys.Fs.read_text("$folder/$name.name")
+        out.push(Shot { name: name.clone(), video, thumb, label: called ?? label_of(name, today) })
+    }
+    out
+}
+
+/// `2026-12-30 14.15.02` becomes `Today 14:15`.
+priv fn label_of(name: str, today: str) -> str {
+    if name.len() < 16 { return name.clone() }
+    let day = name[..10]
+    let time = "${name[11..13]}:${name[14..16]}"
+    if day == today { "Today $time" } else { "$day  $time" }
+}
+
+/// Whether a file's name starts like the ones the toolbox gives: `2026-12-30 14.15.02`.
+priv fn ours(name: str) -> bool {
+    if name.len() < 19 { return false }
+    let shape = std.bytes.of_str("0000-00-00 00.00.00")
+    for i in 0..19 {
+        let b = name.byte(i)
+        if if shape[i] == '0' { b < '0' || b > '9' } else { b != shape[i] } { return false }
+    }
+    true
+}
+
+/// The names of recent things, newest first.
+priv fn recent_names(folder: str) -> Vec<str> needs { std.sys.Fs } {
+    let entries = std.sys.Fs.list(folder.clone()) catch { _ => return [] }
+    let names: Vec<str> = []
+    for entry in entries {
+        for ending in [".png", ".video"] {
+            if entry.name.ends_with(ending) && ours(entry.name) { names.push(entry.name[..entry.name.len() - ending.len()].clone()) }
+        }
+    }
+    names.sort()
+    names.reverse()
+    names
+}
+
+/// Takes the files of a recent thing away. Only ones the toolbox made itself, never the recording.
+priv fn forget_shot(folder: str, name: str) needs { std.sys.Fs } {
+    for ending in [".png", ".video", ".thumb", ".name"] { std.sys.Fs.remove("$folder/$name$ending") catch { _ => {} } }
+}
+
+priv fn load_macros(folder: str) -> Vec<Saved> needs { std.sys.Fs } {
+    let entries = std.sys.Fs.list(folder.clone()) catch { _ => return [] }
+    let out: Vec<Saved> = []
+    let names = [entry.name[..entry.name.len() - 6].clone() for entry in entries if entry.name.ends_with(".macro")]
+    names.sort()
+    for name in names {
+        let text: Option<str> = try std.sys.Fs.read_text("$folder/$name.macro")
+        let (detail, well) = match text {
+            .Some(found) => match try automate.Macro.parse(found) {
+                .Ok(steps) => (if steps.steps.len() == 1 { "1 step" } else { "${steps.steps.len()} steps" }, !steps.steps.is_empty()),
+                .Err(e) => ("Line ${e.line}: ${e.message}", false),
+            },
+            .None => ("This file can't be read", false),
+        }
+        out.push(Saved { name: name.clone(), detail, well })
+    }
+    out
+}
+
+/// A name that can be a file's.
+priv fn file_name(typed: str) -> str {
+    let out = std.text.trim(typed)
+    for bad in ["\\", "/", ":", "*", "?", "\"", "<", ">", "|", "\n", "\t"] { out = std.text.replace(out, bad, "") }
+    out = std.text.trim(out)
+    while out.ends_with(".") { out = out[..out.len() - 1].clone() }
+    out[..out.floor_char_boundary(std.num.min(out.len(), 60))].clone()
+}
+
+priv fn load_phrases(path: str) -> Vec<Phrase> needs { std.sys.Fs } {
+    let text: Option<str> = try std.sys.Fs.read_text(path)
+    if text is .Some(found) { parse_phrases(found) } else { [] }
+}
+
+/// One on each line: the trigger, a tab, and the text with `\n` for new lines.
+priv fn parse_phrases(text: str) -> Vec<Phrase> {
+    let out: Vec<Phrase> = []
+    for line in std.text.lines(text) {
+        let parts = std.text.splitn(line, "\t", 2)
+        if parts.len() != 2 || parts[0].is_empty() || parts[1].is_empty() { continue }
+        let plain = std.text.replace(std.text.replace(std.text.replace(parts[1], "\\\\", "\u{1}"), "\\n", "\n"), "\u{1}", "\\")
+        out.push(Phrase { trigger: parts[0].clone(), text: plain })
+    }
+    out
+}
+
+priv fn phrases_text(phrases: [Phrase]) -> str {
+    let out = ""
+    for p in phrases { out = "$out${p.trigger}\t${std.text.replace(std.text.replace(p.text, "\\", "\\\\"), "\n", "\\n")}\n" }
+    out
+}

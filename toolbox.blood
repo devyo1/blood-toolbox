@@ -1,0 +1,636 @@
+/// A tray app: snip the screen, copy text from it, and pick colors from it.
+namespace toolbox
+
+/// Where to appear: the free part of a monitor, and its scale in percent. Chosen once, so that nothing
+/// jumps to another monitor along with the pointer.
+@derive(Copy, Eq, Show)
+struct Spot { area: screen.Rect, scale: i32 }
+
+priv fn spot() -> Spot needs { Desk } {
+    match try Desk.work_area() {
+        .Ok((area, scale)) => Spot { area, scale },
+        .Err(_) => Spot { area: screen.Rect { x: 0, y: 0, width: 1280, height: 680 }, scale: 100 },
+    }
+}
+
+/// What stands to the left of the words in a notice.
+priv enum Art { Done, Trouble, Preview { picture: screen.Picture }, Swatch { color: u32 } }
+
+/// What a notice is about, for its buttons.
+priv enum Subject { Nothing, Picture { picture: screen.Picture, area: Option<screen.Rect> }, Video { path: str } }
+
+@derive(Copy, Eq, Show)
+priv enum NoticeAct { Expand, Save, Pin, Play, Folder }
+
+/// The short message in the corner after something was copied.
+struct Notice {
+    title: str
+    detail: str
+    art: Art
+    subject: Subject
+    spot: Spot
+    /// When it appeared, in nanoseconds.
+    since: u64
+}
+
+/// The bar at the bottom while something runs, with its Stop button.
+struct Bar { open: bool, words: str, timed: bool, since: u64, spot: Spot, buttons: Buttons, dirty: bool }
+
+/// A recording that is being made.
+struct Take { path: str, thumb: Option<screen.Picture>, stopping: bool }
+
+/// What the second copy is doing on the screen.
+struct Job { name: str, learning: bool, stopping: bool }
+
+struct App {
+    panel: Panel
+    notice: Option<Notice>
+    notice_buttons: Buttons
+    /// When the notice goes, in nanoseconds. It stays while the pointer is on it.
+    until: u64
+    held: bool
+    library: Library
+    /// One or none.
+    viewers: Vec<Viewer>
+    bar: Bar
+    take: Option<Take>
+    job: Option<Job>
+    last: u64
+    closed_at: u64
+    painted: bool
+    /// Where the toolbox keeps its files, and where the settings are.
+    folder: str
+    path: str
+    /// The area snipped last, for doing it again.
+    area: Option<screen.Rect>
+    /// When a delayed snip starts.
+    due: Option<u64>
+    /// Macros whose shortcuts another program has.
+    taken: Vec<str>
+    /// The name given to the last file, and how often.
+    stamp: str
+    stamps: u32
+    /// What was in front where the next picture was taken, for its name.
+    source: Option<Source>
+    /// The picture that was taken or opened last, by its name in Recent.
+    current: str
+    /// Pictures that still need a name. The first one is being worked on.
+    unnamed: Vec<Unnamed>
+}
+
+priv const NOTICE_WIDTH: i32 = 348
+priv const NOTICE_HEIGHT: i32 = 160
+priv const BAR_WIDE: i32 = 376
+priv const BAR_HIGH: i32 = 98
+priv const MILLI: u64 = 1_000_000
+/// The ids of the shortcuts that run macros start here.
+priv const MACRO_IDS: i32 = 101
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, Native, Signal, Desk.Live, input.Native, input.Clipboard.Live, screen.Native, screen.Screen.Live, screen.Reader.Live, screen.Clipboard.Live, automate.Native } {
+        let args = std.os.args()
+        if args.len() == 2 { return help(args[0]) }
+        match try run() {
+            .Ok(_) => 0,
+            .Err(.Running) => 0, // the other copy opens its panel instead
+            .Err(_) => 1,
+        }
+    }
+}
+
+/// The second copy, doing one thing for the first.
+priv fn help(mode: str) -> u8 needs { input.Native, Signal, screen.Screen, screen.Reader, automate.Native, std.sys.Clock, std.sys.Fs, std.sys.Stdio } {
+    let bytes = std.sys.Stdio.read_all_bytes(1 << 18) catch { _ => return 1 }
+    let given = std.text.from_utf8_lossy(bytes)
+    provide { input.Control, input.Desktop.Live, input.Hotkeys.Live, input.Listener.Live } {
+        let (code, words) = match mode {
+            "run" => { provide { Stoppable, automate.Web.Live, Shelves.Memory, Keeping } { run_work(given) } }
+            "watch" => run_scribe(),
+            "name" => run_naming(given),
+            "phrases" => match try run_phrases(given) { .Ok(_) => (0u8, ""), .Err(e) => (1u8, e.message()) },
+            _ => (1u8, "unknown work"),
+        }
+        std.sys.Stdio.write_out(std.bytes.of_str(words)) catch { _ => {} }
+        code
+    }
+}
+
+priv fn run() needs { Desk, input.Clipboard, screen.Screen, screen.Reader, screen.Clipboard, std.sys.Clock, std.sys.Env, std.sys.Fs } fails { Problem } {
+    Desk.start()?
+    defer Desk.stop()
+    let folder = "${(std.sys.Env.var("APPDATA") ?? ".").replace("\\", "/")}/Blood Toolbox"
+    let app = App.new(folder, load_settings("$folder/settings.txt"))
+    app.claim_all()
+    app.panel.autostart = Desk.autostart()
+    app.library.phrases = load_phrases(app.phrases_path())
+    app.start_phrases()
+    let keys = app.panel.shortcut(0)
+    app.say("Blood Toolbox is ready", if keys.is_empty() { "Click the drop by the clock" } else { "Press $keys to snip" }, .Done)
+    while app.turn() {}
+}
+
+fn App.new(folder: str, move settings: Settings) -> App needs { std.sys.Clock } {
+    let nowhere = Spot { area: screen.Rect { x: 0, y: 0, width: 0, height: 0 }, scale: 100 }
+    App {
+        panel: Panel.new(settings), notice: .None, notice_buttons: Buttons.new(), until: 0, held: false, library: Library.new(), viewers: [],
+        bar: Bar { open: false, words: "", timed: false, since: 0, spot: nowhere, buttons: Buttons.new(), dirty: false },
+        take: .None, job: .None, last: std.sys.Clock.now(), closed_at: 0, painted: false, folder: folder.clone(), path: "$folder/settings.txt",
+        area: .None, due: .None, taken: [], stamp: "", stamps: 1, source: .None, current: "", unnamed: [],
+    }
+}
+
+fn App.recent(app: App) -> str { "${app.folder}/recent" }
+fn App.phrases_path(app: App) -> str { "${app.folder}/texts.txt" }
+fn App.macros(app: App) -> str needs { Desk } { "${Desk.folder(.Documents) catch { _ => app.folder.clone() }}/Blood Toolbox/Macros" }
+
+fn App.videos(app: App) -> str needs { Desk } {
+    if !app.panel.settings.videos.is_empty() { return app.panel.settings.videos.clone() }
+    "${Desk.folder(.Videos) catch { _ => app.folder.clone() }}/Blood Toolbox"
+}
+fn App.pictures(app: App) -> str needs { Desk } {
+    if !app.panel.settings.pictures.is_empty() { return app.panel.settings.pictures.clone() }
+    "${Desk.folder(.Pictures) catch { _ => app.folder.clone() }}/Blood Toolbox"
+}
+
+fn App.show_folder(mut app: App, video: bool) needs { Desk, std.sys.Clock, std.sys.Fs } {
+    let folder = if video { app.videos() } else { app.pictures() }
+    let done: Option<()> = try { std.sys.Fs.make_dir_all(folder.clone())?; Desk.open(folder, .AsUsual)? }
+    if done.is_some() { app.close() } else { app.panel.hint = "Can't open that folder" }
+}
+
+/// Files go to another folder from now on. The ones that are there stay.
+fn App.pick_folder(mut app: App, video: bool) needs { Desk, std.sys.Fs } {
+    let now = if video { app.videos() } else { app.pictures() }
+    let chosen = Desk.pick_folder(.Panel, now) catch { e => { if e != .Cancelled { app.panel.hint = "Can't use that one" }; return } }
+    if video { app.panel.settings.videos = chosen } else { app.panel.settings.pictures = chosen }
+    app.save()
+}
+
+/// Claims every shortcut, and remembers which ones other programs have.
+fn App.claim_all(mut app: App) needs { Desk } {
+    app.release_all()
+    app.panel.taken = []
+    app.taken = []
+    for i in 0..ACTIONS {
+        let shortcut = app.panel.settings.shortcuts[i]
+        if shortcut.key != 0 { Desk.hotkey(i.to_i32() + 1, shortcut.modifiers, shortcut.key) catch { _ => { app.panel.taken.push(i) } } }
+    }
+    for i in 0..app.panel.settings.macros.len() {
+        let shortcut = app.panel.settings.macros[i].shortcut
+        Desk.hotkey(MACRO_IDS + i.to_i32(), shortcut.modifiers, shortcut.key) catch { _ => { app.taken.push(app.panel.settings.macros[i].name.clone()) } }
+    }
+}
+
+fn App.release_all(app: App) needs { Desk } {
+    for i in 0..ACTIONS { Desk.release(i.to_i32() + 1) }
+    for i in 0..app.panel.settings.macros.len() + 1 { Desk.release(MACRO_IDS + i.to_i32()) }
+}
+
+/// Whether something has to be drawn again right away.
+fn App.moving(app: App) -> bool { app.painted || app.library.dirty || app.bar.dirty || (!app.viewers.is_empty() && app.viewers[0].dirty) }
+
+/// Handles the next thing that happens. False once it's time to quit.
+fn App.turn(mut app: App) -> bool needs { Desk, input.Clipboard, screen.Screen, screen.Reader, screen.Clipboard, std.sys.Clock, std.sys.Fs } {
+    let (surface, event) = Desk.next(app.patience())
+    // After a long wait, start moving from now.
+    let now = std.sys.Clock.now()
+    if !app.moving() { app.last = now }
+    if app.due is .Some(due) { if now >= due { app.run_tool(.Snip) } }
+    match event {
+        .Quit => return false,
+        .Open => { if app.panel.open { app.close() } else if now - app.closed_at > 300 * MILLI || app.closed_at == 0 { app.open() } }
+        .Hotkey { id } => app.press_hotkey(id),
+        .Recorded { started, well, missing } => app.recorded(started, well, missing),
+        .Saved { well } => {
+            if !well { app.trouble("the picture couldn't be saved") }
+            app.reload_shots()
+        }
+        .Ended { slot } => app.ended(slot),
+        .Nothing => {}
+        other => match surface {
+            .Panel => { if other == .Blur { app.close() } else if app.panel.open && !app.handle(other) { return false } }
+            .Notice => app.handle_notice(other),
+            .Bar => app.handle_bar(other),
+            .Library => app.handle_library(other),
+            .Viewer => app.handle_viewer(other),
+        }
+    }
+    app.paint()
+    true
+}
+
+fn App.press_hotkey(mut app: App, id: i32) needs { Desk, input.Clipboard, screen.Screen, screen.Reader, screen.Clipboard, std.sys.Clock, std.sys.Fs } {
+    if id >= MACRO_IDS {
+        let at = (id - MACRO_IDS).to_u64()
+        if at < app.panel.settings.macros.len() { app.run_macro(app.panel.settings.macros[at].name.clone()) }
+        return
+    }
+    if id < 1 || id > ACTIONS.to_i32() { return }
+    let action = id.to_u64() - 1
+    let page = app.library.page
+    if action < OPEN { app.run_tool(TOOLS[action]) } else if action == LIBRARY { app.open_library(page) } else if app.panel.open { app.close() } else { app.open() }
+}
+
+/// Something happened in the open panel. False if it was a click on Quit.
+fn App.handle(mut app: App, event: Event) -> bool needs { Desk, input.Clipboard, screen.Screen, screen.Reader, screen.Clipboard, std.sys.Clock, std.sys.Fs } {
+    app.painted = true
+    if event is .Key { code, modifiers } {
+        if app.panel.binding is .Some(action) { app.bind(action, code.to_u32(), modifiers); return true }
+        if code == 27 { if app.panel.sheet == .Main { app.close() } else { app.panel.turn_to(app.panel.sheet.above()) }; return true }
+        if code == 115 && modifiers == 1 { app.close(); return true }
+    }
+    if event is .Down { .. } { app.end_binding(); app.panel.hint = "" }
+    if app.panel.handle(event) is .Some(control) {
+        match control {
+            .Run { tool } | .Use { tool } => app.run_tool(tool),
+            .Macros => { app.close(); app.open_library(.Macros) }
+            .Slot { slot } => { if slot < app.panel.settings.favorites.len() { app.run_tool(app.panel.settings.favorites[slot]) } else { app.panel.turn_to(.Tools) } }
+            .Tools => app.panel.turn_to(.Tools),
+            .Back => app.panel.turn_to(app.panel.sheet.above()),
+            .Bind { action } => {
+                // Shortcuts would do their work instead of being heard here.
+                app.release_all()
+                app.panel.hint = ""
+                app.panel.binding = .Some(action)
+            }
+            .Star { tool } => app.star(tool),
+            .Autostart => {
+                let on = !app.panel.autostart
+                match try Desk.set_autostart(on) { .Ok(_) => { app.panel.autostart = on }, .Err(_) => { app.panel.hint = "Windows didn't allow it" } }
+            }
+            .Library | .OpenLibrary => { let page = app.library.page; app.close(); app.open_library(page) }
+            .Video => app.panel.turn_to(.Video),
+            .Sound => { app.panel.settings.video.sound = !app.panel.settings.video.sound; app.save() }
+            .Microphone => { app.panel.settings.video.microphone = !app.panel.settings.video.microphone; app.save() }
+            .Webcam => app.switch_webcam(),
+            .Pick { what } => app.show_devices(what),
+            .Choose { at } => app.choose_device(at),
+            .PutIn { corner } => { app.panel.settings.video.corner = corner; app.save() }
+            .Pointer => { app.panel.settings.video.pointer = !app.panel.settings.video.pointer; app.save() }
+            .Smooth { on } => { app.panel.settings.video.smooth = on; app.save() }
+            .Quality { level } => { app.panel.settings.video.quality = level; app.save() }
+            .Recordings => app.show_folder(true),
+            .Saving => app.panel.turn_to(.Saving),
+            .Keep => { app.panel.settings.keep = !app.panel.settings.keep; app.save() }
+            .Names => { app.panel.settings.names = !app.panel.settings.names; app.save() }
+            .OpenFolder { video } => app.show_folder(video),
+            .PickFolder { video } => app.pick_folder(video),
+            .Github => match try Desk.open("https://github.com/devyo1", .AsUsual) { .Ok(_) => app.close(), .Err(_) => app.trouble("no browser opened") },
+            .Quit => return false,
+        }
+    }
+    true
+}
+
+/// Turns the webcam on or off for recordings. This only looks which ones there are, and opens none.
+fn App.switch_webcam(mut app: App) needs { Desk, std.sys.Fs } {
+    if !app.panel.settings.video.webcam {
+        let found = Desk.devices(.Webcams)
+        if found.is_empty() { app.panel.hint = "No webcam found"; return }
+        let chosen = app.panel.settings.devices.webcam.id.clone()
+        if !(found.any { d => d.id == chosen }) { app.panel.settings.devices.webcam = found[0].clone() }
+    }
+    app.panel.settings.video.webcam = !app.panel.settings.video.webcam
+    app.save()
+}
+
+/// Opens the page to choose a microphone, a program or a webcam.
+fn App.show_devices(mut app: App, what: Listing) needs { Desk } {
+    let found = Desk.devices(what)
+    if what == .Webcams && found.is_empty() { app.panel.hint = "No webcam found"; return }
+    let options: Vec<Device> = match what {
+        .Microphones => [Device { id: "", name: "The one Windows uses" }],
+        .Programs => [Device { id: "", name: "Every app" }],
+        .Webcams => [],
+    }
+    for device in found { options.push(device.clone()) }
+    // The chosen one stays in the list while it's unplugged or closed.
+    let chosen = app.panel.settings.devices.get(what)
+    if !chosen.id.is_empty() && !(options.any { d => d.id == chosen.id }) { options.push(chosen) }
+    app.panel.turn_to(.Pick { what, count: options.len() })
+    app.panel.options = options
+}
+
+fn App.choose_device(mut app: App, at: u64) needs { std.sys.Fs } {
+    if app.panel.sheet is .Pick { what, .. } {
+        let device = app.panel.options[at].clone()
+        // Whoever chooses a sound wants to hear it. The webcam has only its own switch.
+        match what {
+            .Microphones => { app.panel.settings.devices.microphone = device; app.panel.settings.video.microphone = true }
+            .Programs => { app.panel.settings.devices.program = device; app.panel.settings.video.sound = true }
+            .Webcams => { app.panel.settings.devices.webcam = device }
+        }
+        app.save()
+        app.panel.turn_to(.Video)
+    }
+}
+
+/// What a key means while a shortcut is being changed.
+priv enum Typed { Waiting, Cancel, Clear, Wanted { shortcut: Shortcut }, Refused { why: str } }
+
+/// `id` is the shortcut that is being changed.
+fn App.judge(app: App, id: i32, key: u32, modifiers: u32) -> Typed needs { Desk } {
+    if key == 27 { return .Cancel }
+    if (key >= 16 && key <= 18) || key == 91 || key == 92 { return .Waiting } // still holding Shift, Ctrl, Alt or Windows
+    if (key == 46 || key == 8) && modifiers == 0 { return .Clear }
+    let wanted = Shortcut { modifiers, key }
+    let refusal = wanted.refusal()
+    if !refusal.is_empty() { return .Refused { why: refusal } }
+    for i in 0..ACTIONS { if i.to_i32() + 1 != id && app.panel.settings.shortcuts[i] == wanted { return .Refused { why: "${action_name(i)} has that one" } } }
+    for i in 0..app.panel.settings.macros.len() {
+        if i.to_i32() + MACRO_IDS != id && app.panel.settings.macros[i].shortcut == wanted { return .Refused { why: "${app.panel.settings.macros[i].name} has that one" } }
+    }
+    match try Desk.hotkey(id, wanted.modifiers, wanted.key) { .Ok(_) => .Wanted { shortcut: wanted }, .Err(_) => .Refused { why: "Another program has it" } }
+}
+
+/// The next key while the shortcut of a tool is being changed.
+fn App.bind(mut app: App, action: u64, key: u32, modifiers: u32) needs { Desk, std.sys.Fs } {
+    let wanted = match app.judge(action.to_i32() + 1, key, modifiers) {
+        .Waiting => return,
+        .Cancel => { app.panel.hint = ""; app.end_binding(); return }
+        .Refused { why } => { app.panel.hint = why.clone(); return }
+        .Clear => NO_SHORTCUT,
+        .Wanted { shortcut } => shortcut,
+    }
+    app.panel.settings.shortcuts[action] = wanted
+    app.panel.hint = ""
+    app.end_binding()
+    app.save()
+}
+
+fn App.end_binding(mut app: App) needs { Desk } {
+    if app.panel.binding == .None && app.library.binding == .None { return }
+    app.panel.binding = .None
+    app.library.binding = .None
+    app.claim_all()
+}
+
+fn App.star(mut app: App, tool: Tool) needs { std.sys.Fs } {
+    if app.panel.settings.favorites.contains(tool) { app.panel.settings.favorites.retain { t => t != tool } }
+    else if app.panel.settings.favorites.len() >= FAVORITES { app.panel.hint = "Unstar one first"; return }
+    else { app.panel.settings.favorites.push(tool) }
+    app.save()
+}
+
+fn App.save(mut app: App) needs { std.sys.Fs } {
+    match try save_settings(app.path, app.panel.settings) { .Ok(_) => {}, .Err(_) => { app.panel.hint = "Couldn't save that" } }
+}
+
+/// How long to wait for the next event, in milliseconds: one frame while something moves, forever if nothing does.
+fn App.patience(app: App) -> i32 needs { std.sys.Clock } {
+    if app.moving() { return 0 }
+    let now = std.sys.Clock.now()
+    let next: Option<u64> = app.due
+    if app.notice.is_some() && !app.held { next = .Some(std.num.min(app.until, next ?? app.until)) }
+    if app.bar.open && app.bar.timed {
+        // The next full second.
+        let turn = now + 1000 * MILLI - (now - app.bar.since) % (1000 * MILLI)
+        next = .Some(std.num.min(turn, next ?? turn))
+    }
+    if next is .Some(at) { return if at > now { ((at - now) / MILLI + 1).to_i32() } else { 0 } }
+    -1
+}
+
+fn App.open(mut app: App) needs { Desk } {
+    app.panel.open = true
+    app.panel.spot = spot()
+    app.panel.turn_to(.Main)
+    app.panel.turned = 1.0
+    app.panel.autostart = Desk.autostart()
+    app.painted = true
+}
+
+fn App.close(mut app: App) needs { Desk, std.sys.Clock } {
+    if !app.panel.open { return }
+    app.end_binding()
+    app.panel.open = false
+    app.closed_at = std.sys.Clock.now()
+    app.painted = true
+}
+
+/// Takes our own windows off the screen at once.
+fn App.clear_screen(mut app: App) needs { Desk, std.sys.Clock } {
+    app.close()
+    app.panel.opened = 0.0
+    app.notice = .None
+    Desk.hide(.Panel)
+    Desk.hide(.Notice)
+}
+
+fn App.run_tool(mut app: App, tool: Tool) needs { Desk, input.Clipboard, screen.Screen, screen.Reader, screen.Clipboard, std.sys.Clock, std.sys.Fs } {
+    app.clear_screen()
+    app.due = .None
+    match tool {
+        .Snip => app.copy_picture(.AreaOrWindow),
+        .Window => app.copy_picture(.Window),
+        .Screen => app.copy_shot(.None),
+        .Record => app.record(),
+        .Text => app.copy_text(),
+        .Color => app.copy_color(),
+        .Mark => { if app.chosen(.AreaOrWindow) is .Some(picture) { let _ = app.remember(picture); app.view(picture, .Some(.Arrow)) } }
+        .Pin => {
+            if app.chosen(.AreaOrWindow) is .Some(picture) {
+                let _ = app.remember(picture)
+                app.pin(picture, app.area)
+            }
+        }
+        .Repeat => { if app.area is .Some(area) { app.copy_shot(.Some(area)) } else { app.copy_picture(.AreaOrWindow) } }
+        .Delay => {
+            app.say("Snipping in 3 seconds", "Open the menu you want", .Done)
+            app.due = .Some(std.sys.Clock.now() + 3000 * MILLI)
+        }
+    }
+    app.last = std.sys.Clock.now()
+}
+
+/// An area without asking, or the whole monitor.
+fn App.copy_shot(mut app: App, area: Option<screen.Rect>) needs { Desk, screen.Screen, screen.Clipboard, std.sys.Clock, std.sys.Fs } {
+    let place = area ?? this_monitor() catch { e => { app.trouble(e.message()); return } }
+    let shot = screen.Screen.capture(place, false) catch { e => { app.trouble(e.message()); return } }
+    app.look_at(place)
+    app.keep(shot, area)
+}
+
+/// The monitor with the pointer on it.
+priv fn this_monitor() -> screen.Rect needs { screen.Screen } fails { screen.Error } {
+    let at = screen.Screen.pointer()?
+    let monitors = screen.Screen.monitors()?
+    for monitor in monitors { if monitor.area.contains(at) { return monitor.area } }
+    monitors[0].area
+}
+
+/// What the user chose, or nothing if they changed their mind.
+fn App.chosen(mut app: App, choice: Choice) -> Option<screen.Picture> needs { Desk, screen.Screen, std.sys.Clock } {
+    let (picture, area) = Desk.snip(choice) catch { e => {
+        if e != .Cancelled { app.trouble(e.message()) }
+        return .None
+    } }
+    if choice != .Pixel { app.area = .Some(area); app.look_at(area) }
+    .Some(picture)
+}
+
+fn App.copy_picture(mut app: App, choice: Choice) needs { Desk, screen.Clipboard, screen.Screen, std.sys.Clock, std.sys.Fs } {
+    if app.chosen(choice) is .Some(picture) { app.keep(picture, app.area) }
+}
+
+/// Copies a picture, remembers it, and offers what else can be done with it.
+fn App.keep(mut app: App, picture: screen.Picture, area: Option<screen.Rect>) needs { Desk, screen.Clipboard, std.sys.Clock, std.sys.Fs } {
+    let saved = app.remember(picture)
+    screen.Clipboard.write(picture) catch { _ => { app.trouble("the clipboard is busy"); return } }
+    let size = "${picture.width} × ${picture.height}"
+    let keeping = app.panel.settings.keep
+    app.offer(if keeping && saved { "Copied and saved" } else { "Copied to clipboard" }, if keeping && !saved { "Couldn't save it to your folder" } else { size }, small(picture), .Picture { picture: picture.clone(), area })
+}
+
+/// Small enough to show in the notice.
+priv fn small(picture: screen.Picture) -> Art {
+    match try picture.shrink_to(160) { .Ok(preview) => .Preview { picture: preview }, .Err(_) => .Done }
+}
+
+fn App.copy_text(mut app: App) needs { Desk, input.Clipboard, screen.Reader, screen.Screen, std.sys.Clock } {
+    if app.chosen(.AreaOrWindow) is .Some(picture) {
+        let lines = try { screen.Reader.read(picture, screen.ReadOptions {})? } catch { e => { app.trouble(e.message()); return } }
+        if lines.is_empty() { app.trouble("no text found there"); return }
+        let words = std.text.join([line.text.clone() for line in lines], "\n")
+        input.Clipboard.write(words) catch { _ => { app.trouble("the clipboard is busy"); return } }
+        app.say("Text copied", lines[0].text, .Done)
+    }
+}
+
+fn App.copy_color(mut app: App) needs { Desk, input.Clipboard, screen.Screen, std.sys.Clock } {
+    if app.chosen(.Pixel) is .Some(picture) {
+        if picture.color_at(0, 0) is .Some(color) {
+            let code = color_code(color)
+            input.Clipboard.write(code) catch { _ => { app.trouble("the clipboard is busy"); return } }
+            let solid: u32 = 0xFF000000 | (color.red.to_u32() << 16) | (color.green.to_u32() << 8) | color.blue.to_u32()
+            app.say("Color copied", code, .Swatch { color: solid })
+        }
+    }
+}
+
+/// Like `#FF3B4A`.
+priv fn color_code(color: screen.Color) -> str { "#${std.text.to_hex([color.red, color.green, color.blue]).upper()}" }
+
+fn App.say(mut app: App, title: str, detail: str, move art: Art) needs { Desk, std.sys.Clock } { app.offer(title, detail, art, .Nothing) }
+
+fn App.offer(mut app: App, title: str, detail: str, move art: Art, move subject: Subject) needs { Desk, std.sys.Clock } {
+    let now = std.sys.Clock.now()
+    let long: u64 = if subject is .Nothing { if art is .Trouble { 3700 } else { 2200 } } else { 6000 }
+    app.notice = .Some(Notice { title: title.clone(), detail: detail.clone(), art, subject, spot: spot(), since: now })
+    app.notice_buttons = Buttons.new()
+    app.until = now + long * MILLI
+    app.held = false
+    app.last = now
+    app.painted = true
+}
+
+fn App.trouble(mut app: App, message: str) needs { Desk, std.sys.Clock } { app.say("That didn't work", message, .Trouble) }
+
+/// Draws whatever moved. Leaves `painted` false once everything is still.
+fn App.paint(mut app: App) needs { Desk, std.sys.Clock } {
+    let now = std.sys.Clock.now()
+    let seconds = std.num.min((now - app.last).to_f32() / 1_000_000_000.0, 0.05)
+    app.last = now
+    let was_visible = app.panel.opened > 0.0
+    let moving = app.panel.animate(seconds)
+    if app.panel.opened > 0.0 && (moving || app.painted) { app.panel.present() }
+    if was_visible && app.panel.opened == 0.0 { Desk.hide(.Panel) }
+    let gone = false
+    if app.notice is .Some(notice) {
+        let glowing = app.notice_buttons.animate(seconds, notice.places().len())
+        let arriving = now - notice.since < 220 * MILLI
+        let leaving = now >= app.until && !app.held
+        if leaving && now >= app.until + 200 * MILLI { gone = true }
+        else if arriving || leaving || glowing || app.painted { notice.present(now, if leaving { .Some(app.until) } else { .None }, app.notice_buttons) }
+        moving = moving || arriving || leaving || glowing
+    }
+    if gone { app.notice = .None; Desk.hide(.Notice) }
+    app.painted = moving && !(gone && !app.panel.open && app.panel.opened == 0.0)
+    app.library.present(now, seconds, app.panel.settings, app.taken)
+    if !app.viewers.is_empty() { app.viewers[0].present(now, seconds) }
+    app.bar.present(now, seconds)
+}
+
+/// Pixels at this scale.
+priv fn pixels(size: i32, scale: i32) -> i32 { size * scale / 100 }
+
+fn Panel.present(p: Panel) needs { Desk } {
+    let Spot { area, scale } = p.spot
+    let shown = eased(p.opened)
+    Desk.begin(.Panel, PANEL_WIDTH, PANEL_HEIGHT, scale)
+    p.draw()
+    let slide = ((1.0 - shown) * 18.0).to_i32()
+    Desk.show(.Panel, area.x + area.width - pixels(PANEL_WIDTH - 12, scale), area.y + area.height - pixels(PANEL_HEIGHT - 12 - slide, scale), (shown * 255.0).to_u32())
+}
+
+/// The buttons of a notice. A preview can be clicked as well.
+fn Notice.places(n: Notice) -> Vec<(NoticeAct, Box)> {
+    let y = MARGIN + 73.0
+    match n.subject {
+        .Nothing => [],
+        .Picture { .. } => [
+            (.Expand, Box { x: MARGIN + 12.0, y: MARGIN + 24.0, w: 84.0, h: 76.0 }),
+            (.Expand, Box { x: MARGIN + 108.0, y, w: 78.0, h: 28.0 }),
+            (.Save, Box { x: MARGIN + 192.0, y, w: 62.0, h: 28.0 }),
+            (.Pin, Box { x: MARGIN + 260.0, y, w: 28.0, h: 28.0 }),
+        ],
+        .Video { .. } => [(.Play, Box { x: MARGIN + 108.0, y, w: 66.0, h: 28.0 }), (.Folder, Box { x: MARGIN + 180.0, y, w: 104.0, h: 28.0 })],
+    }
+}
+
+fn Notice.present(n: Notice, now: u64, leaving: Option<u64>, buttons: Buttons) needs { Desk } {
+    let Spot { area, scale } = n.spot
+    let shown = eased((now - n.since).to_f32() / 200_000_000.0)
+    if leaving is .Some(from) { shown = 1.0 - eased((now - from).to_f32() / 200_000_000.0) }
+    Desk.begin(.Notice, NOTICE_WIDTH, NOTICE_HEIGHT, scale)
+    n.draw(buttons)
+    let slide = ((1.0 - shown) * 24.0).to_i32()
+    Desk.show(.Notice, area.x + area.width - pixels(NOTICE_WIDTH - 12 - slide, scale), area.y + area.height - pixels(NOTICE_HEIGHT - 12, scale), (shown * 255.0).to_u32())
+}
+
+fn Notice.draw(n: Notice, buttons: Buttons) needs { Desk } {
+    let here = n.places()
+    // Both kinds stand on the same bottom edge.
+    let high: f32 = if here.is_empty() { 76.0 } else { 100.0 }
+    let body = Box { x: MARGIN, y: MARGIN + 112.0 - high, w: 300.0, h: high }
+    shadow(body, 14.0)
+    round(body, 14.0, PANEL_TOP, PANEL_BOTTOM, EDGE)
+    let frame = Box { x: body.x + 12.0, y: body.y + 12.0, w: 84.0, h: high - 24.0 }
+    let text_x = frame.x + 64.0
+    match n.art {
+        .Preview { picture } => {
+            round(frame, 8.0, 0xFF0C0D10, 0xFF0C0D10, mixed(EDGE, RED, buttons.lit(0)))
+            // As large as fits, in the middle.
+            let w = picture.width.to_f32()
+            let h = picture.height.to_f32()
+            let k = std.num.min(std.num.min((frame.w - 4.0) / w, (frame.h - 4.0) / h), 1.0)
+            Desk.image(picture, frame.x + (frame.w - w * k) / 2.0, frame.y + (frame.h - h * k) / 2.0, w * k, h * k, 6.0)
+            text_x = frame.x + 96.0
+        }
+        .Swatch { color } => round(Box { x: frame.x, y: frame.y, w: 52.0, h: 52.0 }, 12.0, color, color, 0x40FFFFFF),
+        .Done => badge(frame, .Done, RED),
+        .Trouble => badge(frame, .Trouble, 0xFFFFB020),
+    }
+    let width = body.x + body.w - text_x - 34.0
+    Desk.text(n.title, text_x, body.y + 13.0, width, 24.0, 14.0, true, .Left, INK)
+    Desk.text(n.detail, text_x, body.y + 35.0, width + 20.0, 20.0, 12.0, false, .Left, QUIET)
+    logo(body.x + body.w - 30.0, body.y + 14.0, 16.0)
+    for i in 0..here.len() {
+        let (act, place) = here[i]
+        if place.h > 40.0 { continue } // the preview
+        let area = buttons.area(i, place)
+        let lit = buttons.lit(i)
+        match act {
+            .Expand => word_button(area, lit, .Expand, "Expand", false),
+            .Save => word_button(area, lit, .Save, "Save", false),
+            .Pin => { card(area, lit); icon(.Pin, area.x + 6.0, area.y + 6.0, 16.0, mixed(0xFFD7D8DE, RED, lit)) }
+            .Play => word_button(area, lit, .Play, "Play", false),
+            .Folder => word_button(area, lit, .Folder, "Show file", false),
+        }
+    }
+}
+
+priv fn badge(frame: Box, kind: Icon, color: u32) needs { Desk } {
+    round(Box { x: frame.x, y: frame.y, w: 52.0, h: 52.0 }, 12.0, faded(color, 0.18), faded(color, 0.18), CLEAR)
+    icon(kind, frame.x + 14.0, frame.y + 14.0, 24.0, color)
+}

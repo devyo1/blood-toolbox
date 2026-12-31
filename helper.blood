@@ -1,0 +1,142 @@
+/// What a second copy of the toolbox does: run a macro, record one, or replace text shortcuts.
+/// It ends with the toolbox, and a macro that is stuck never holds the toolbox up.
+namespace toolbox
+
+priv const STOPPED: u8 = 3
+
+/// Between the values and the macro.
+priv const REST: str = "\u{1E}"
+
+/// The stop shortcut, or the Stop button in the toolbox.
+priv layer Stoppable: input.Hotkeys needs { input.Hotkeys, Signal } {
+    fn add(id: u32, hotkey: input.Hotkey) fails { input.Error } { input.Hotkeys.add(id, hotkey)? }
+    fn remove(id: u32) fails { input.Error } { input.Hotkeys.remove(id)? }
+    fn next(timeout_ms: u32) -> Option<u32> fails { input.Error } {
+        if Signal.stopping() != 0 { return .Some(49001) } // what automate claims its stop shortcut as
+        input.Hotkeys.next(timeout_ms)?
+    }
+    fn clear() { input.Hotkeys.clear() }
+}
+
+/// Where a macro's screenshots go: the folder for pictures and the one for recent things. `names` if
+/// they are named by the window they show.
+@derive(Eq, Show)
+pub struct Shelf { pictures: str, recent: str, names: bool }
+
+pub shareable service Shelves {
+    fn set(shelf: Shelf)
+    fn shelf() -> Shelf
+}
+
+pub layer Shelves.Memory: Shelves {
+    let state: std.sync.Shared<std.sync.Mutex<Shelf>> = std.sync.Shared.new_mutex<Shelf>(Shelf { pictures: ".", recent: "", names: false })
+    fn set(shelf: Shelf) { std.sync.Shared.with_mutex(state) { mut s => { s = shelf.clone() } } }
+    fn shelf() -> Shelf { std.sync.Shared.with_mutex(state) { mut s => s.clone() } }
+}
+
+/// Saves a macro's screenshots, and shows them in Recent as well.
+priv layer Keeping: automate.Album needs { Shelves, screen.Screen, std.sys.Clock, std.sys.Fs } {
+    fn keep(name: str, picture: screen.Picture) fails { automate.Problem } {
+        let shelf = Shelves.shelf()
+        let now: Option<std.time.DateTime> = try std.time.local(std.sys.Clock.wall())
+        let stamp = if now is .Some(at) { stamp_of(at) } else { "2000-01-01 00.00.00" }
+        let called = file_name(name)
+        if called.is_empty() && shelf.names { called = front_name() }
+        let bytes = picture.to_png() catch { error => fail .Screen { error } }
+        let saved = if called.is_empty() { "Picture $stamp" } else { called.clone() }
+        let done: Option<()> = try {
+            std.sys.Fs.make_dir_all(shelf.pictures.clone())?
+            std.sys.Fs.write_atomic(free_path(shelf.pictures, saved, ".png"), bytes)?
+        }
+        if done.is_none() { fail .Unsaved { message: "the screenshot couldn't be saved" } }
+        if shelf.recent.is_empty() { return }
+        let recent = without_ending(free_path(shelf.recent, stamp, ".png"))
+        // It's saved already, so it doesn't matter much if Recent doesn't get it.
+        let _: Option<()> = try {
+            std.sys.Fs.make_dir_all(shelf.recent.clone())?
+            std.sys.Fs.write_atomic("$recent.thumb", picture.shrink_to(320)?.to_png()?)?
+            if !called.is_empty() { std.sys.Fs.write_atomic("$recent.name", std.bytes.of_str(called))? }
+            std.sys.Fs.write_atomic("$recent.png", bytes)?
+        }
+    }
+}
+
+/// A name from the window in front, or nothing.
+priv fn front_name() -> str needs { screen.Screen } {
+    let id = screen.Screen.active() catch { _ => return "" }
+    let found: Option<Option<screen.Window>> = try screen.Screen.window(id)
+    if found is .Some(.Some(w)) { (Source { program: w.program.clone(), title: w.title.clone(), whole: true }).name([]) } else { "" }
+}
+
+/// What the toolbox gives a macro to run.
+priv fn work_text(shelf: Shelf, values: [(str, str)], text: str) -> str {
+    let out = "${shelf.pictures}$PART${shelf.recent}$PART${if shelf.names { "on" } else { "off" }}$REST"
+    for (name, value) in values { out = "$out$name$PART$value$PART" }
+    "$out$REST$text"
+}
+
+/// Runs a macro. Returns the exit code, and what went wrong.
+priv fn run_work(given: str) -> (u8, str)
+    needs { input.Keyboard, input.Mouse, input.Desktop, input.Hotkeys, screen.Screen, screen.Reader, std.sys.Clock, automate.Web, automate.Album, Shelves } {
+    let halves = std.text.splitn(given, REST, 3)
+    if halves.len() != 3 { return (1, "nothing to run") }
+    let shelf = std.text.split(halves[0], PART)
+    if shelf.len() == 3 { Shelves.set(Shelf { pictures: shelf[0].clone(), recent: shelf[1].clone(), names: shelf[2] == "on" }) }
+    let parts = std.text.split(halves[1], PART)
+    let values: Map<str, str> = Map.new<str, str>()
+    let i: u64 = 0
+    while i + 1 < parts.len() { values.insert(parts[i].clone(), parts[i + 1].clone()); i += 2 }
+    let steps = automate.Macro.parse(halves[2]) catch { e => return (1, "line ${e.line}: ${e.message}") }
+    let result: (u8, str) = (0, "")
+    automate.stoppable({ => {
+        match try steps.run(values) {
+            .Ok(_) => {}
+            .Err(e) => { result = if e.problem == .Stopped { (STOPPED, "") } else { (1, "line ${e.line}: ${e.problem.message()}") } }
+        }
+    } }) catch { e => return (1, "the stop shortcut can't be claimed: ${e.message()}") }
+    result
+}
+
+/// Writes down what the user does until they stop it.
+priv fn run_scribe() -> (u8, str) needs { input.Listener, screen.Screen, screen.Reader, Signal } {
+    input.Listener.start(.All) catch { e => return (1, e.message()) }
+    defer input.Listener.stop()
+    let s = Scribe.new()
+    while true {
+        let stopping = Signal.stopping() != 0
+        // What came before the stop still counts.
+        let event = input.Listener.next(if stopping { 0 } else { 100 }) catch { e => return (1, e.message()) }
+        if event is .Some(found) { if !s.feed(found) { break } } else if stopping { break }
+    }
+    s.settle()
+    (0, "${std.text.join(s.lines, "\n")}\n")
+}
+
+/// Replaces text shortcuts as they are typed, until it's ended.
+priv fn run_phrases(given: str) needs { input.Listener, input.Keyboard, Signal } fails { input.Error } {
+    let expander = input.Expander.new()
+    for phrase in parse_phrases(given) { expander.add(phrase.trigger, phrase.text) }
+    input.Listener.start(.Keyboard)?
+    defer input.Listener.stop()
+    while Signal.stopping() == 0 {
+        if input.Listener.next(2000)? is .Some(event) {
+            if expander.feed(event) is .Some(found) { found.replace() catch { _ => {} } } // a window that refuses keys
+        }
+    }
+}
+
+/// The names in a macro that need a value, like `{name}`.
+priv fn blanks(steps: automate.Macro) -> Vec<str> {
+    let values: Map<str, str> = Map.new<str, str>()
+    let out: Vec<str> = []
+    // The macro itself says what is missing, one at a time.
+    while out.len() < 20 {
+        let failed = match try steps.check_values(values) { .Ok(_) => return out, .Err(e) => e.problem.message() }
+        let start = "there is no value for {"
+        if !failed.starts_with(start) { return out }
+        let name = failed[start.len()..failed.len() - 1].clone()
+        values.insert(name.clone(), "")
+        out.push(name)
+    }
+    out
+}

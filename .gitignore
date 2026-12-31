@@ -1,0 +1,8 @@
+# Build output
+*.exe
+*.pdb
+*.obj
+*.o
+/target/
+# Local Blood store
+/.blood/
